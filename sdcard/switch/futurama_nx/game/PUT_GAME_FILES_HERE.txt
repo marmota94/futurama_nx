@@ -1,0 +1,11 @@
+Put your own Futurama (Xbox, NTSC-U or PAL) game files here.
+
+Option A (recommended): the extracted disc contents, so that this file exists:
+    sdmc:/switch/futurama_nx/game/default.xbe
+
+Option B: a disc image placed one level up:
+    sdmc:/switch/futurama_nx/futurama.iso
+    (FAT32 SD cards cannot hold files over 4 GB: use an extracted folder or an
+    xiso-trimmed image, or format the card as exFAT.)
+
+No game data is distributed with this port.
