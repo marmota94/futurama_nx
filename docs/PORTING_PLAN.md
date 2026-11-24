@@ -101,45 +101,148 @@ clicks. Xbox face layout: A bottom, B right, X left, Y top. Switch: B bottom, A 
 
 Selectable in `config.ini` (`button_layout = switch | xbox`, default `switch`) and in the settings menu.
 
-## 4. Goals in detail
+## 4. Milestones
 
-### Goal 1: reach the menu
+Order is fixed: each milestone builds on the previous one. "Done when" is checked on the real Switch
+(192.168.1.107), never only in the build.
 
-1. `CMakeLists.txt` for Switch (`Switch.cmake` toolchain): `fut_core` sources unchanged, new `fut_nx` (DkDevice,
-   NxGamepads, SDL shim, audout), `nx_add_shader_program` for the two shaders, `nx_create_nro` with romfs (shaders,
-   icon), NACP title "Futurama".
-2. `DkDevice` (section 2) and `NxMain`.
-3. Logging: stdout/stderr to `sdmc:/switch/futurama_nx/log.txt`; `FatalError` already writes to stderr then aborts.
-4. Audio can run offline (silent) at first: upstream already has `InitOffline()` + `RenderFrames()`.
-5. Exit on + held / HOME close: `appletMainLoop()` returning false.
+| # | Milestone | Done when |
+|---|-----------|-----------|
+| M0 | Toolchain and test loop | `futurama_nx.nro` builds in Docker with 12 jobs, is sent with `nxlink`, prints to the host |
+| M1 | Boot game | Splashes and intro movies draw, PAL language menu and main menu react to the pad |
+| M2 | Load game | New game reaches level 1-1 and is playable; save, quit to menu, load the save, continue |
+| M3 | Dev tool / trainer | Overlay menu: level select, health, ammo, lives, charge, invulnerability, unlock extras, perf overlay |
+| M4 | Sound | Music, SFX, speech and movie audio through `audout`, no crackle, in sync with movies |
+| M5 | Performance | Stable 60 fps handheld and docked in the heaviest levels, movies at full speed |
+| M6 | Widescreen | 16:9 (854x480 logical) Hor+ with the HUD at the edges; 4:3 still selectable |
 
-Acceptance: legal splash, NI splash, intro movies, language menu (PAL), main menu navigable.
+### M0: toolchain and test loop
 
-### Goal 2: audio
+State (2026-11-24): **the whole game core already compiles for the Switch.** A smoke build of `fut_core` (116 files:
+core, audio, video, engine, game) with `devkitpro/devkita64:20260219` and `-j12` finished in 33 s. The only error
+was SSE intrinsics in `src/audio/xdsound/XdsMath.cpp`, fixed by `patches/0001-xdsmath-no-sse.patch` (portable
+`Fistp` / `Cvtt` that return the x86 "indefinite" `0x80000000` for NaN and out-of-range input, because ARM
+`fcvtzs` saturates instead).
 
-- `audout` 48 kHz stereo s16, 4 buffers of 512-1024 frames, a dedicated thread on core 2 calling the SDL shim's
-  stream callback (which runs the VP/GP/EP mix exactly as on PC).
-- Alternative if latency or CPU is a problem: `audren` (lower latency, more setup).
+Work:
 
-### Goal 3: widescreen
+1. Top-level `CMakeLists.txt`: lists `base/src` files (the `fut_core` list taken from upstream), plus `src/nx/*`
+   and `app/nx/NxMain.cpp`; `nx_generate_nacp`, `nx_create_nro` with romfs (shaders, icon).
+2. `tools/build.sh`, run in Docker. It copies `base/` to the build tree, strips CRLF from the patched files (the
+   Windows checkout uses `core.autocrlf`, the patches are LF), applies `patches/*.patch`, configures and builds.
 
-Upstream already supports it: `ni::ScreenCanvas::width` = round(480 x aspect), Hor+ field of view, HUD anchored to the
-edges, movies and 4:3 art pillarboxed. On Switch: `aspect = 16:9` (854x480 logical), scaled to 1280x720 / 1920x1080.
-Config option, default 16:9; 4:3 keeps the original picture with black bars.
+   ```
+   docker run --rm --cpus=12 -v "%cd%":/src -w /src devkitpro/devkita64:20260219 tools/build.sh -j12
+   ```
 
-### Goal 4: performance
+   Pin the image tag (`20260219`), not `latest`.
+3. `tools/deploy.sh`: FTP upload to `192.168.1.107:5000`
+   (`curl -T futurama_nx.nro ftp://192.168.1.107:5000/switch/futurama_nx/`), then
+   `nxlink -a 192.168.1.107 -s futurama_nx.nro` for stdout. nxlink in Docker needs its server port reachable from
+   the Switch: run the container with `-p 28771:28771`, or run `nxlink` from a Windows devkitPro install.
+4. Game data (the 1.8 GB extracted PAL disc in `gamefolder/`) is uploaded once over FTP to
+   `sdmc:/switch/futurama_nx/game/`. The largest file, `FutPAL00.img`, is 603 MB: fine for FAT32.
+5. `log.txt` on the SD card mirrors stdout; pull it back over FTP after a crash.
+6. Crashes: Atmosphère writes `sdmc:/atmosphere/crash_reports/*.log` with the PC and a backtrace; resolve with
+   `aarch64-none-elf-addr2line -e futurama_nx.elf` (keep the `.elf` of every deployed build).
 
-Candidates, to be measured with a frame-time overlay and `log.txt` timings first:
+### M1: boot game
 
-- **CPU budget:** Switch A57 @ 1020 MHz (1785 MHz with overclock tools). Game logic is from a 733 MHz Pentium III,
-  probably fine; the hot spots are likely the **DSP56300 interpreter** (`src/audio/dsp`, effects + reverb in software),
-  the **WMV2 decoder** (movies) and the per-draw CPU work (vertex conversion, constant packing).
-- **Threads:** game on core 0, audio mix on core 2, movie decode on core 1.
-- **Render scale:** 1.0 (854x480) handheld or 1.5 (1280x720); docked 2.25 (1920x1080) only if GPU time allows.
-- **Draw path:** convert vertices once per vertex-buffer revision instead of per draw; skip pushing unchanged
-  constants; batch descriptor writes.
-- **Compiler:** `-O3 -mcpu=cortex-a57`, LTO; keep `-ffp-contract=off` (determinism).
-- **Movies:** YUV->RGB in the shader with planar textures, decode on a worker thread.
+1. `src/nx/DkDevice.{h,cpp}`: the deko3d backend (section 2). First pass for correctness only, without the
+   per-frame optimisations. Shaders: `fixedfunction.hlsl` to GLSL 460 by hand, compiled by `uam` at build time.
+2. `src/nx/SDL3/SDL.h` shim (only the SDL symbols the kept files use: clock, delay, audio stream, gamepad types),
+   so `SdlSoundBackend.cpp` and `MovieService.cpp` build unchanged. Audio runs offline (silent) in M1.
+3. `src/nx/NxGamepads.cpp` (libnx `pad*`), `src/nx/NxLauncher.cpp` (fixed paths), `app/nx/NxMain.cpp` (the loop
+   of upstream `GameMain.cpp` inside `appletMainLoop()`).
+4. Switch button layout (Nintendo confirm on A), as in 3.1.
+5. Check first on hardware: front-face winding with the upper-left origin, clears under a scissor, `precise` in
+   `uam`, memory footprint (title takeover needed: applet mode has ~440 MB).
+
+Done when: legal splash, NI splash, intro movies, language menu and main menu, all navigable.
+
+### M2: load game
+
+1. Front end to Ingame: levels stream from the `.img` archives on the SD card. Measure load times against the
+   DVD; add a read-ahead buffer if a load takes more than a few seconds.
+2. Saves: upstream `SaveStorage` writes under the pref folder; point it at `sdmc:/switch/futurama_nx/saves/`.
+3. Render targets and rendered textures used in levels (shadows, screen effects) compared with the PC build.
+4. HOME button and sleep: `appletSetFocusHandlingMode` so the game pauses while out of focus and resumes cleanly.
+
+Done when: new game, play level 1-1 to the first checkpoint, save, exit to the menu, load, continue. Then one
+level of each world.
+
+### M3: dev tool / trainer
+
+The game already contains its cheat engine: `CheatRecorder::Apply(App&, index)` in `src/game/app/CheatCodes.cpp`
+(29 codes: 22 level warps, health 100, ammo 999, +5 lives, charge, invulnerability toggle, unlock-all extras,
+skip intermissions). The trainer calls it directly, so it changes no game logic and pokes no memory.
+
+1. Overlay renderer in `DkDevice`: own small shader and built-in bitmap font, drawn over the game image before
+   present. Shared with the settings menu and the perf overlay.
+2. Open with hold `-` + press `R` (settings stay on `-` + `+`). The game is paused while it is open (no
+   `App::Frame()` calls) and pad input is not forwarded.
+3. Pages:
+   - **Cheats:** health, ammo, lives, charge, invulnerable (shows its state), unlock extras, skip intermissions.
+   - **Level select:** the 22 level codes by name (names from the XBE table at `0x002D615C`).
+   - **Dev:** perf overlay on/off, frame step (paused, `ZR` runs one `App::Frame()`), slow motion (1/2, 1/4),
+     render scale, wireframe (`DkPolygonMode_Line`), skip movie, screenshot (RGBA dump to SD), log tail.
+4. A few trainer actions bound to hotkeys while playing, configurable in `config.ini`.
+
+Done when: every entry works in a level and in the front end, and a level warp from the pause state does not crash.
+
+### M4: sound
+
+1. Shim `SDL_AudioStream` fed by an `audout` thread: 48 kHz stereo s16, 3-4 buffers of 1024 frames, thread on
+   core 2, float to s16 with clamping.
+2. The mix is upstream code (VP voice processor, GP DSP56300 interpreter, EP encoder), unchanged.
+3. Movie audio goes through the same backend via `MovieService`; check A/V sync over a full movie.
+4. Fallback for latency or underruns: `audren` with one voice.
+
+Done when: music, SFX, speech in all 5 languages and movie audio play with no underruns logged over 30 minutes.
+
+### M5: performance
+
+Measure first: the perf overlay (M3) shows fps, game ms, audio-mix ms, movie-decode ms, GPU ms (timestamp
+counters) and draws per frame. Per-level averages go to `log.txt`.
+
+Likely hot spots, in order:
+
+1. **DSP56300 interpreter** (audio effects and reverb): own thread on core 2 (from M4); if still over budget,
+   pre-decode the DSP program once per load instead of decoding each cycle.
+2. **WMV2 movie decoder**: worker thread on core 1; NEON for IDCT and motion compensation (`Wmv2Kernels.cpp`);
+   YUV to RGB in the fragment shader (planar textures) instead of the CPU YUY2 expansion.
+3. **Per-draw CPU work in DkDevice**: convert vertices once per buffer revision, push only changed constants,
+   bump allocators, no allocation per draw.
+4. **Compiler**: `-O3`, LTO; keep `-ffp-contract=off` (the frame-perfect float behaviour depends on it).
+5. **Render scale**: 1.5x (1280x720) handheld; 2.25x (1920x1080) docked if GPU time allows, else 1.5x.
+6. Overclocking (sys-clk) is the user's choice; the target is 60 fps at stock clocks (CPU 1020 MHz).
+
+Done when: 60 fps (16.6 ms) on the heaviest levels found in M2, handheld and docked, at stock clocks.
+
+### M6: widescreen
+
+Upstream already implements it (`--aspect 16:9`): canvas width = round(480 x aspect), Hor+ FOV, HUD anchored to
+the edges, movies and 4:3 art pillarboxed. On the Switch:
+
+1. `config.ini` `aspect = 16:9 | 4:3` (default 16:9), also in the settings menu (restart needed: the canvas size
+   is fixed before `App::Init`).
+2. Swap blit: 16:9 fills 1280x720 / 1920x1080 with no bars; 4:3 is centred with black bars.
+3. Check every level for visible world edges (upstream warns about them) and list them in the README.
+
+Done when: all worlds checked at 16:9, HUD and menus correct, 4:3 output unchanged.
+
+### 4.1 Tools
+
+| Tool | Use here |
+|------|----------|
+| `devkitpro/devkita64:20260219` Docker image (GCC, libnx, deko3d, `uam`, `nxlink`, `elf2nro`, `nacptool`, `build_romfs`) | M0-M6 |
+| deko3d + `uam` | the renderer (section 2) |
+| Mesa GL / EGL portlibs (`libEGL`, `libGLESv2`, `libglad`, in the image) | fallback only: a GL backend is quicker to write but slower; use it if a deko3d blocker appears |
+| SDL2 portlib (in the image) | not used: SDL3 for the Switch is NDA-only, and the SDL surface the game needs is small enough to shim |
+| `nxlink` | send the `.nro`, stdout to the host |
+| FTP (port 5000 on the Switch) | game data, `config.ini`, `log.txt`, saves |
+| Atmosphère crash reports + `addr2line` | crash triage |
+| [SwitchPorts list](https://github.com/robzilla10001/SwitchPorts#xbox) | other Xbox ports to compare approaches (Halo CE, JSRF, Conker recomp, Splinter Cell); no Futurama entry yet |
 
 ## 5. Decisions (2026-11-20)
 

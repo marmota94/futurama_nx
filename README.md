@@ -4,19 +4,21 @@ A Nintendo Switch (homebrew, `.nro`) port of **Futurama (Xbox, 2003)**, built on
 [hiburn8/futurama-the-game-the-recomp](https://github.com/hiburn8/futurama-the-game-the-recomp), a full C++
 decompilation of the original Xbox game (CC0).
 
-Status: **planning / documentation**. Nothing is built yet. See [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
+Status: **M0**. The game core compiles for the Switch (with `patches/0001-xdsmath-no-sse.patch`); no `.nro` yet. See [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
 
-## Goals (in order)
+## Milestones (in order)
 
-| # | Goal | Done when |
-|---|------|-----------|
-| 1 | Boot to the main menu | Intro splashes and movies play, the front-end menu draws and reacts to the pad |
-| 1b | Switch button layout | A/B and X/Y swapped relative to the Xbox positions (Nintendo-style confirm on A) |
-| 2 | Audio | Music, SFX, speech and movie audio play through `audout`/`audren` |
-| 3 | Widescreen | 16:9 canvas (854x480 logical) using the recomp's built-in Hor+ widescreen |
-| 4 | Performance | Stable 60 fps handheld and docked (profiling, threading, GPU-side work) |
+| # | Milestone | Done when |
+|---|-----------|-----------|
+| M0 | Toolchain | `.nro` builds in Docker (12 jobs) and runs through `nxlink` |
+| M1 | Boot game | Splashes, intro movies, language and main menu navigable (Nintendo confirm on A) |
+| M2 | Load game | New game into level 1-1, save, load, continue |
+| M3 | Dev tool / trainer | Overlay: level select, cheats (the game's own `CheatRecorder`), frame step, perf overlay |
+| M4 | Sound | Music, SFX, speech and movie audio through `audout` |
+| M5 | Performance | Stable 60 fps handheld and docked |
+| M6 | Widescreen | 16:9 Hor+ (854x480 logical) using the recomp's built-in support |
 
-Extras: in-game settings menu (hold `-` + press `+`), docked 1080p / handheld 720p switching, FPS / perf overlay.
+Details: [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
 
 ## Technical choices
 
