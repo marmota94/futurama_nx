@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
     sv.pal = vfs.IsPal();
     text::CreateAppFont(sv.readFile);
     game::app::App app(sv);
-    const u64 base = armGetSystemTick();
+    u64 base = armGetSystemTick();                    // (moved forward by the time spent suspended, below)
     app.qpc = 0;
     app.input.onRumble = [&](const input::Pad& p) { gamepads.SetMotors(p.Port(), p.motorLeft, p.motorRight); };
     if (!app.Init(nullptr)) return finish(Fail("App::Init failed"));
@@ -189,7 +189,16 @@ int main(int argc, char** argv) {
     u64 second = armGetSystemTick(), frameTicks = 0;
     u32 framesThisSecond = 0, drawsAtSecond = 0;
     s32 f = 0;
-    for (; appletMainLoop(); ++f) {
+    // HOME and sleep: appletMainLoop blocks while the game is out of focus (the default focus mode of an
+    // application suspends it); that time is taken out of the game's clock, so it resumes where it was (App::Frame
+    // caps a long frame to six steps anyway; movies keep their own clock).
+    for (;; ++f) {
+        const u64 before = armGetSystemTick();
+        if (!appletMainLoop()) break;
+        if (const u64 away = armGetSystemTick() - before; Seconds(away) > 0.25) {
+            base += away;
+            nx::Log("resumed after %.1f s out of focus", Seconds(away));
+        }
         if (nx::DevLoopPending()) {
             nx::Log("quitting at frame %d: starting the new build", f);
             break;
