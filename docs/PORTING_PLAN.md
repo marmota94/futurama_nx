@@ -172,6 +172,20 @@ Work:
 
 ### M1: boot game
 
+State (2026-11-30): **done when met on the Switch.** With nobody at the console (scripted input and screenshots,
+`src/nx/NxAutotest.h`): the PAL language menu, the legal splash, the NDL / Gamebryo splash, the intro movies (YUY2
+colours right), the main menu's 3D scene with the selection following the pad, and a new game's loading screen and
+intro movie. 1850 frames without a fault. Found on hardware:
+
+- deko3d with `DkDeviceFlags_OriginUpperLeft` takes D3D's clip space as is (NDC y = +1 at the top): no y negation
+  in the shaders, front face CW as D3D11Device.
+- One `DkCmdBuf` per frame in flight. With one buffer for both, the next frame's commands overwrote the previous
+  frame's command memory while the GPU still ran them, a queue fault a few seconds in.
+- Screenshots read the back buffer back through the frame ring, with an L2 flush barrier.
+
+Open (later milestones): about 20 fps in the menus and 10 fps in movies (M5: the offline sound render and the WMV2
+decoder are the first suspects); sound is silent (M4); rendering not yet compared with the PC build frame by frame.
+
 1. `src/nx/DkDevice.{h,cpp}`: the deko3d backend (section 2). First pass for correctness only, without the
    per-frame optimisations. Shaders: `fixedfunction.hlsl` to GLSL 460 by hand, compiled by `uam` at build time.
 2. `src/nx/SDL3/SDL.h` shim (only the SDL symbols the kept files use: clock, delay, audio stream, gamepad types),

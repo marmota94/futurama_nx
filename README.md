@@ -4,8 +4,8 @@ A Nintendo Switch (homebrew, `.nro`) port of **Futurama (Xbox, 2003)**, built on
 [hiburn8/futurama-the-game-the-recomp](https://github.com/hiburn8/futurama-the-game-the-recomp), a full C++
 decompilation of the original Xbox game (CC0).
 
-Status: **M0 done**. `futurama_nx.nro` builds, is sent with `nxlink` and runs on the Switch: it finds the disc, loads
-`default.xbe` and checks memory and SD speed, then closes itself. No game loop yet (M1). See [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
+Status: **M1 done**. The game boots on the Switch: language menu, splashes, intro movies, main menu and into a new
+game, drawn by the deko3d backend. Silent (M4) and about 20 fps (M5) for now. See [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
 
 ## Milestones (in order)
 
