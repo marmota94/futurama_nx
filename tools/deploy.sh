@@ -10,6 +10,7 @@
 # protocol: while the previous build waits, it takes the new one and starts it, so no one has to open the netloader.
 #   --ftp       upload over FTP instead (port 5000, e.g. ftpd / sys-ftpd), no launch, no stdout
 #   --wait N    stop listening to the app's stdout after N seconds (default: until the app quits)
+#   --autotest S  a test script for the run (src/nx/NxAutotest.h), e.g. shot_every:120,press:600:START,quit:1800
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,10 +19,12 @@ ELF="$ROOT/build/nx/futurama_nx.elf"
 IP="192.168.1.107"
 FTP=0
 WAIT=0
+ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ftp) FTP=1 ;;
         --wait) WAIT="$2"; shift ;;
+        --autotest) ARGS=(--args "autotest=$2"); shift ;;
         *) IP="$1" ;;
     esac
     shift
@@ -38,5 +41,5 @@ else
     # itself, so no nxlink outlives the script and keeps port 28771)
     limit=()
     [[ "$WAIT" != 0 ]] && limit=(timeout -k 5 "$WAIT")
-    "${limit[@]}" stdbuf -o0 -e0 nxlink -a "$IP" -r 5 -p futurama_nx/futurama_nx.nro -s "$NRO"
+    "${limit[@]}" stdbuf -o0 -e0 nxlink -a "$IP" -r 5 -p futurama_nx/futurama_nx.nro "${ARGS[@]}" -s "$NRO"
 fi

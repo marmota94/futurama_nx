@@ -1,0 +1,53 @@
+// The deko3d backend of the recorded D3D8 stream: base/src/render/xd3d/D3D11Device.h translated to the Switch's GPU
+// API (docs/PORTING_PLAN.md 2). Every Clear / draw / Swap the decompiled renderer issues is executed from the library
+// state at that moment, with one GLSL program pair (shaders/fixedfunction.vert / .frag, fixedfunction.hlsl line for
+// line) reproducing the D3D8 fixed-function pipeline with the Xbox enum values. Same NOT PORTED list as D3D11Device:
+// combiner pixel shader programs, bump-env ops, VERTEXBLEND, point sprites.
+//
+// The frame: the commands of one game frame go into one command list, submitted at Swap with the presentation (the
+// back buffer drawn into the largest rectangle of its shape in the swap chain image, black around it). Two frames in
+// flight: each has its command memory and a data ring (vertices, indices, texture uploads) and a fence; a ring that
+// fills mid-frame submits what it has and waits for the GPU (rare). Resources are never freed upstream, so textures
+// and render targets live in bump-allocated image memory with permanent descriptor slots.
+#pragma once
+
+#include "render/xd3d/XD3DDevice.h"
+
+#include <memory>
+#include <string>
+
+namespace fut::nx {
+
+class DkDevice : public render::xd3d::XD3DDevice {
+public:
+    DkDevice();
+    ~DkDevice() override;
+
+    // The swap chain on the default window at width x height (1280 x 720 handheld). The shaders come from romfs
+    // (romfsInit before). After SetCanvasSize; the targets are made at the render scale.
+    bool Init(u32 width, u32 height, std::string& error);
+    enum class Filter { Linear, Nearest };
+    void SetFilter(Filter filter);
+    // As D3D11Device::SetRenderScale: factor <= 0 = auto (the canvas fills the swap chain's rectangle of its shape).
+    void SetRenderScale(double factor);
+    double RenderScale() const;
+    u32 draws() const { return draws_; }
+    // The next Swap also writes the back buffer (physical size, before the presentation's scaling) to `path` as a
+    // 32-bit TGA (the port's screenshots: remote checks with nobody at the Switch, the trainer's screenshot key).
+    void RequestScreenshot(const std::string& path);
+    // Waits for the GPU (before quitting).
+    void WaitIdle();
+
+    void Clear(u32 count, const render::xd3d::D3DRECT* rects, u32 flags, u32 color, f32 z, u32 stencil) override;
+    void Swap(u32 flags) override;
+    void DrawVertices(u32 primitive, u32 start, u32 count) override;
+    void DrawIndexedVertices(u32 primitive, u32 count, const u16* data) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    u32 draws_ = 0;
+    void Draw(u32 primitive, const u16* list, u32 count, u32 start);
+};
+
+}  // namespace fut::nx

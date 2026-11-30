@@ -1,19 +1,38 @@
-// futurama_nx, M0 (toolchain and test loop): no game yet. The .nro brings up the console text screen, stdout over
-// nxlink and log.txt, then checks what M1 builds on: the process's memory (title takeover or applet mode), the disc
-// on the SD card (NxLauncher.h), its default.xbe loaded as the game image (core/XbeImage.h) and the archives the Vfs
-// mounts, with the read speed of the SD card. It closes itself after 5 s (+ sooner), or with the dev loop on
-// (NxDevLoop.h) when the next build arrives.
+// futurama_nx: the game booted as upstream app/game/GameMain.cpp boots it (the App on the user's disc, drawn by the
+// decompiled renderer), on the Switch: the deko3d backend (nx/DkDevice.h) instead of D3D11, libnx pads
+// (nx/NxGamepads.h), fixed paths on the SD card (nx/NxLauncher.h), the clock from armGetSystemTick.
+//
+// Sound runs offline in M1 (the SDL shim has no audio output yet: the backend renders and drops each frame's
+// samples, so the game logic still sees voices end). Saves go to sdmc:/switch/futurama_nx/saves.
+//
+// Test support, for runs with nobody at the Switch: stdout over nxlink and log.txt (nx/NxLog.h), the dev loop that
+// takes the next build (nx/NxDevLoop.h: the game quits into it), scripted input / screenshots / quit
+// (nx/NxAutotest.h). Without a disc, the reason is shown on a text screen, which closes itself after 10 s.
 #include "core/XbeImage.h"
 #include "core/fs/Vfs.h"
+#include "engine/ni/ScreenCanvas.h"
+#include "game/app/App.h"
+#include "game/app/SaveStorage.h"
+#include "game/sound/GameSound.h"
+#include "game/text/TextObject.h"
+#include "nx/DkDevice.h"
+#include "nx/NxAutotest.h"
 #include "nx/NxDevLoop.h"
+#include "nx/NxGamepads.h"
 #include "nx/NxLauncher.h"
 #include "nx/NxLog.h"
+#include "platform/sdl/MovieService.h"
+#include "platform/sdl/SdlSoundBackend.h"
+#include "render/nixbox/NiXBoxRenderer.h"
 
 #include <switch.h>
 
 #include <malloc.h>
+#include <sys/stat.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -38,115 +57,167 @@ bool CheckDisc(const std::string& source, std::string& error) {
 
 double Seconds(u64 ticks) { return double(ticks) / double(armGetSystemTickFreq()); }
 
-const char* AppletName(AppletType type) {
-    switch (type) {
-    case AppletType_Application: return "application (title takeover)";
-    case AppletType_SystemApplication: return "system application";
-    case AppletType_LibraryApplet: return "library applet (album: limited memory)";
-    case AppletType_OverlayApplet: return "overlay applet";
-    case AppletType_SystemApplet: return "system applet";
-    default: return "unknown";
-    }
-}
-
-// (libnx reserves the whole of the process's free memory as the heap at start, so the kernel's "used" is always
-// about the total; what the game has taken is malloc's own count)
-void LogMemory() {
+void LogMemory(const char* when) {
     u64 total = 0;
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     const struct mallinfo mi = mallinfo();
-    nx::Log("memory: %llu MB for the process, %zu MB of the heap in use", (unsigned long long)(total >> 20),
-            size_t(mi.uordblks) >> 20);
+    nx::Log("memory (%s): %llu MB for the process, %zu MB of the heap in use", when,
+            (unsigned long long)(total >> 20), size_t(mi.uordblks) >> 20);
 }
 
-// The M0 checks; false when the disc is missing or broken (the reason is logged).
-bool Check() {
-    nx::Log("futurama_nx M0 (" __DATE__ " " __TIME__ ")");
-    nx::Log("stdout over nxlink: %s", nxlink ? "yes" : "no");
-    nx::Log("applet type: %s", AppletName(appletGetAppletType()));
-    LogMemory();
-
-    const u64 t0 = armGetSystemTick();
-    std::string error;
-    const std::string source = nx::FindDisc(CheckDisc, error);
-    if (source.empty()) {
-        nx::Log("no disc found:\n%s", error.c_str());
-        nx::Log("copy the extracted disc to %s/game/ (game/default.xbe must exist)", nx::kHomeDir);
-        return false;
-    }
-    nx::Log("disc: %s (search %.2f s)", source.c_str(), Seconds(armGetSystemTick() - t0));
-
-    fs::Vfs vfs;
-    if (!vfs.Open(source, error)) {
-        nx::Log("%s: %s", source.c_str(), error.c_str());
-        return false;
-    }
-    nx::Log("region: %s, %zu archives mounted", vfs.IsPal() ? "PAL" : "NTSC", vfs.Archives().Count());
-    for (size_t i = 0; i < vfs.Archives().Count(); ++i) nx::Log("  %s", vfs.Archives().PathOf(i).c_str());
-
-    std::vector<u8> data;
-    if (!vfs.ReadFile("default.xbe", data)) {
-        nx::Log("default.xbe not readable");
-        return false;
-    }
-    const size_t xbeSize = data.size();
-    if (!xbe::LoadGameImage(std::move(data), &error)) {
-        nx::Log("default.xbe: %s", error.c_str());
-        return false;
-    }
-    nx::Log("default.xbe: %zu bytes, loaded as the game image", xbeSize);
-
-    // the SD card's read speed through the game's own disc reads (M2 compares level loads against the DVD): the
-    // last archive mounted, 64 MB at most, in 4 MB reads
-    if (vfs.Archives().Count() > 0) {
-        const std::string name = vfs.Archives().PathOf(vfs.Archives().Count() - 1);
-        u64 size = 0;
-        vfs.DiscFileSize(name, size);
-        std::vector<u8> buffer(4u << 20);
-        u64 total = 0;
-        const u64 r0 = armGetSystemTick();
-        while (total < (64u << 20) && total + buffer.size() <= size) {
-            if (!vfs.ReadDisc(name, total, buffer.data(), buffer.size())) break;
-            total += buffer.size();
-        }
-        const double s = Seconds(armGetSystemTick() - r0);
-        nx::Log("read %llu MB of %s (%llu MB) in %.2f s: %.1f MB/s", (unsigned long long)(total >> 20), name.c_str(),
-                (unsigned long long)(size >> 20), s, s > 0 ? double(total) / (1 << 20) / s : 0.0);
-    }
-    LogMemory();
-    return true;
-}
-
-}  // namespace
-
-int main(int, char**) {
+// A start-up error on the console text screen (no graphics yet): shown 10 s, or until + is pressed.
+int Fail(const std::string& text) {
+    nx::Log("%s", text.c_str());
     consoleInit(nullptr);
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    std::printf("futurama_nx\n\n%s\n\nSee %s/log.txt. Closing in 10 s (+ closes now).\n", text.c_str(), nx::kHomeDir);
     PadState pad;
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
-    if (R_SUCCEEDED(socketInitializeDefault())) nxlink = nxlinkStdio() >= 0;
-    nx::LogOpen();
-
-    const bool ok = Check();
-    // auto close: nobody is at the Switch during tests, so the app never waits for a button (+ quits early). With
-    // the dev loop on (NxDevLoop.h) it waits for the next build instead, and quits into it when it arrives.
-    const nx::DevLoopConfig devLoop = nx::ReadDevLoopConfig();
-    const double closeAfter = devLoop.enabled ? devLoop.waitSeconds : 5.0;
-    if (devLoop.enabled) nx::DevLoopStart();
-    nx::Log("M0 checks %s. Closing in %.0f s (+ closes now).", ok ? "passed" : "failed", closeAfter);
-    consoleUpdate(nullptr);
-
     const u64 start = armGetSystemTick();
-    while (appletMainLoop() && Seconds(armGetSystemTick() - start) < closeAfter && !nx::DevLoopPending()) {
+    while (appletMainLoop() && Seconds(armGetSystemTick() - start) < 10.0 && !nx::DevLoopPending()) {
         padUpdate(&pad);
         if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
         consoleUpdate(nullptr);
     }
-    if (nx::DevLoopPending()) nx::Log("closing: starting the new build");
-    nx::DevLoopStop();
-    nx::LogClose();
-
-    socketExit();
     consoleExit(nullptr);
-    return 0;
+    return 1;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (R_SUCCEEDED(socketInitializeDefault())) nxlink = nxlinkStdio() >= 0;
+    nx::LogOpen();
+    nx::Log("futurama_nx M1 (" __DATE__ " " __TIME__ "), stdout over nxlink: %s", nxlink ? "yes" : "no");
+    if (appletGetAppletType() != AppletType_Application)
+        nx::Log("warning: not in title takeover (applet mode has little memory): hold R when starting a game");
+    LogMemory("start");
+    if (nx::ReadDevLoopConfig().enabled) nx::DevLoopStart();
+    auto finish = [&](int rc) {
+        nx::DevLoopStop();
+        nx::LogClose();
+        romfsExit();
+        socketExit();
+        return rc;
+    };
+    if (R_FAILED(romfsInit())) return finish(Fail("romfs missing (the .nro is damaged)"));
+
+    // ---- the disc and the original's data tables ----
+    std::string error;
+    const std::string source = nx::FindDisc(CheckDisc, error);
+    if (source.empty())
+        return finish(Fail("No disc found. Copy the extracted disc to " + std::string(nx::kHomeDir) +
+                           "/game/ (game/default.xbe must exist).\n\n" + error));
+    fs::Vfs vfs;
+    if (!vfs.Open(source, error)) return finish(Fail(source + ": " + error));
+    {
+        std::vector<u8> data;
+        if (!vfs.ReadFile("default.xbe", data)) return finish(Fail(source + ": default.xbe not found"));
+        if (!xbe::LoadGameImage(std::move(data), &error)) return finish(Fail(source + ": " + error));
+    }
+    nx::Log("disc: %s (%s, %zu archives)", source.c_str(), vfs.IsPal() ? "PAL" : "NTSC", vfs.Archives().Count());
+    const std::vector<u8>& xbeFile = xbe::GameImage().Bytes();
+
+    nx::Autotest autotest;
+    std::string script;                               // (the argument autotest=a:b,c:d: lines and spaces)
+    for (int i = 1; i < argc; ++i)
+        if (std::string a = argv[i]; a.rfind("autotest=", 0) == 0) {
+            script = a.substr(9);
+            std::replace(script.begin(), script.end(), ',', '\n');
+            std::replace(script.begin(), script.end(), ':', ' ');
+        }
+    if (!script.empty()) autotest.LoadText(script);
+    else autotest.Load(std::string(nx::kHomeDir) + "/autotest.txt");
+    if (autotest.Active()) mkdir((std::string(nx::kHomeDir) + "/shots").c_str(), 0777);
+
+    // ---- the device (the canvas 640 x 480: 4:3, the original's; the widescreen option is M6) ----
+    nx::DkDevice device;
+    ni::ScreenCanvas::width = 640;
+    device.SetCanvasSize(640, ni::ScreenCanvas::kHeight);
+    device.SetRenderScale(0);                         // auto: the swap chain's 4:3 rectangle (960 x 720 handheld)
+    if (!device.Init(1280, 720, error)) return finish(Fail(error));
+    nx::Log("render scale %.3f", device.RenderScale());
+    render::nixbox::NiXBoxRenderer renderer(device);  // the factory 0x0014C200 (App+0x104)
+    nx::NxGamepads gamepads;
+    const std::filesystem::path saveDir = std::string(nx::kHomeDir) + "/saves";
+    game::app::HostSaveStorage saves(saveDir);
+    saves.readDisc = [&](const std::string& path, std::vector<u8>& out) { return vfs.ReadFile(path, out); };
+
+    // the sound layer as upstream (SdlSoundBackend with the step-based voice status), offline until M4
+    platform::SdlSoundBackend::Options audioOptions;
+    audioOptions.stepStatus = true;
+    platform::SdlSoundBackend soundBackend(audioOptions);
+    const bool soundOffline = !soundBackend.Init();
+    if (soundOffline) soundBackend.InitOffline();
+    nx::Log("sound: %s", soundOffline ? "offline (silent)" : "audout");
+    std::vector<s32> soundDrop;
+    {
+        std::vector<u8> data;
+        if (vfs.ReadFile("xbox/dsstdfx.bin", data)) soundBackend.SetEffectsImage(data);
+        soundBackend.LoadXbeTables(xbeFile);
+    }
+    platform::MovieService movies(vfs, &soundBackend, xbeFile);
+    sound::XboxSound sound(&soundBackend, [&](const std::string& path, std::vector<u8>& out) {
+        return vfs.ReadFile(path, out);
+    });
+    game::app::AppServices sv;
+    sv.readFile = [&](const std::string& path, std::vector<u8>& out) { return vfs.ReadFile(path, out); };
+    sv.streamFile = sv.readFile;
+    sv.sound = &sound;
+    sv.movies = &movies;
+    sv.readPad = [&](u32 port) -> const input::GamepadState* { return gamepads.State(port); };
+    sv.deviceChanges = [&](u32& ins, u32& rem) { return gamepads.TakeChanges(ins, rem); };
+    sv.renderer = &renderer;
+    sv.saves = &saves;
+    sv.qpf = armGetSystemTickFreq();
+    sv.pal = vfs.IsPal();
+    text::CreateAppFont(sv.readFile);
+    game::app::App app(sv);
+    const u64 base = armGetSystemTick();
+    app.qpc = 0;
+    app.input.onRumble = [&](const input::Pad& p) { gamepads.SetMotors(p.Port(), p.motorLeft, p.motorRight); };
+    if (!app.Init(nullptr)) return finish(Fail("App::Init failed"));
+    LogMemory("after App::Init");
+
+    // ---- the loop ----
+    u64 second = armGetSystemTick(), frameTicks = 0;
+    u32 framesThisSecond = 0, drawsAtSecond = 0;
+    s32 f = 0;
+    for (; appletMainLoop(); ++f) {
+        if (nx::DevLoopPending()) {
+            nx::Log("quitting at frame %d: starting the new build", f);
+            break;
+        }
+        if (autotest.Quit(u32(f))) {
+            nx::Log("autotest: quit at frame %d", f);
+            break;
+        }
+        if (autotest.Active()) gamepads.Inject(autotest.Input(u32(f)));
+        gamepads.Poll();
+        if (const std::string shot = autotest.Screenshot(u32(f)); !shot.empty()) device.RequestScreenshot(shot);
+        const u64 t0 = armGetSystemTick();
+        app.frame = f;
+        app.qpc = armGetSystemTick() - base;
+        if (!app.Frame()) {                           // (the App quits: no context requested)
+            nx::Log("the game quit at frame %d", f);
+            break;
+        }
+        if (soundOffline) {                           // (offline: the published state rendered and dropped)
+            soundDrop.clear();
+            soundBackend.RenderFrames(25 * app.lastSteps, soundDrop);   // 800 samples per 1/60 s step
+        }
+        frameTicks += armGetSystemTick() - t0;
+        ++framesThisSecond;
+        if (Seconds(armGetSystemTick() - second) >= 5.0) {
+            const double s = Seconds(armGetSystemTick() - second);
+            nx::Log("frame %d: %.1f fps, %.2f ms per frame (game + render), %.0f draws per frame", f,
+                    framesThisSecond / s, Seconds(frameTicks) * 1000.0 / std::max(framesThisSecond, 1u),
+                    double(device.draws() - drawsAtSecond) / std::max(framesThisSecond, 1u));
+            second = armGetSystemTick(), frameTicks = 0, framesThisSecond = 0, drawsAtSecond = device.draws();
+        }
+    }
+    device.WaitIdle();
+    LogMemory("end");
+    nx::Log("%d frames", f);
+    return finish(0);
 }

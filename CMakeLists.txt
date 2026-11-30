@@ -1,7 +1,7 @@
 # futurama_nx: the recomp (base/, upstream, unchanged) built for the Nintendo Switch as a homebrew .nro.
 # Configure through tools/build.sh: it passes FUT_BASE_DIR, a copy of base/ with patches/*.patch applied.
 cmake_minimum_required(VERSION 3.25)
-project(futurama_nx VERSION 0.0.1 LANGUAGES C CXX)
+project(futurama_nx VERSION 0.1.0 LANGUAGES C CXX)
 
 if(NOT NINTENDO_SWITCH)
     message(FATAL_ERROR "Switch only: configure with -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake")
@@ -142,15 +142,45 @@ list(TRANSFORM FUT_CORE_SOURCES PREPEND "${FUT_BASE_DIR}/")
 add_library(fut_core STATIC ${FUT_CORE_SOURCES})
 target_include_directories(fut_core PUBLIC "${FUT_BASE_DIR}/src")
 
+# The upstream platform files kept unchanged: the sound backend and the movie service (over the SDL shim in
+# src/nx/SDL3), the texture decoder.
+set(FUT_KEPT_SOURCES
+    src/platform/sdl/SdlSoundBackend.cpp
+    src/platform/sdl/MovieService.cpp
+    src/render/TextureDecode.cpp
+)
+list(TRANSFORM FUT_KEPT_SOURCES PREPEND "${FUT_BASE_DIR}/")
+
 # The Switch platform layer.
 add_library(fut_nx STATIC
     src/nx/NxLog.cpp
     src/nx/NxLauncher.cpp
     src/nx/NxDevLoop.cpp
+    src/nx/NxGamepads.cpp
+    src/nx/NxAutotest.cpp
+    src/nx/DkDevice.cpp
+    ${FUT_KEPT_SOURCES}
 )
-target_include_directories(fut_nx PUBLIC src)
 find_package(ZLIB REQUIRED)                       # (portlibs: the dev loop's nxlink transfers)
-target_link_libraries(fut_nx PUBLIC fut_core ZLIB::ZLIB)
+target_include_directories(fut_nx PUBLIC src src/nx)   # (src/nx: the SDL3/SDL.h shim)
+target_link_libraries(fut_nx PUBLIC fut_core ZLIB::ZLIB deko3d)
+
+# The shaders (shaders/*.vert / *.frag, GLSL for uam) as romfs:/shaders/<name>.dksh.
+dkp_add_asset_target(futurama_nx_romfs "${CMAKE_CURRENT_BINARY_DIR}/romfs")
+foreach(shader fixedfunction.vert fixedfunction.frag quad.vert clear.frag blit.frag)
+    string(REGEX MATCH "[a-z]+$" stage "${shader}")
+    string(REPLACE "." "_" name "${shader}")
+    set(inlined "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}")
+    add_custom_command(
+        OUTPUT "${inlined}"
+        COMMAND "${CMAKE_COMMAND}" -DIN=${CMAKE_SOURCE_DIR}/shaders/${shader}
+                -DINC=${CMAKE_SOURCE_DIR}/shaders/draw.glsl -DOUT=${inlined} -P ${CMAKE_SOURCE_DIR}/shaders/inline.cmake
+        DEPENDS shaders/${shader} shaders/draw.glsl shaders/inline.cmake
+        VERBATIM
+    )
+    nx_add_shader_program(shader_${name} "${inlined}" ${stage} OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.dksh")
+    dkp_install_assets(futurama_nx_romfs DESTINATION shaders TARGETS shader_${name})
+endforeach()
 
 add_executable(futurama_nx
     app/nx/NxMain.cpp
@@ -166,4 +196,5 @@ nx_generate_nacp(futurama_nx.nacp
 )
 nx_create_nro(futurama_nx
     NACP futurama_nx.nacp
+    ROMFS futurama_nx_romfs
 )
