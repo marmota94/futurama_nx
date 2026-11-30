@@ -209,7 +209,7 @@ struct DkDevice::Impl {
     DkDevice* self = nullptr;
     ::DkDevice device = nullptr;
     DkQueue queue = nullptr;
-    DkCmdBuf cmd = nullptr;
+    DkCmdBuf cmd = nullptr;                           // (the current frame's: frames[slot].cmd)
     DkSwapchain swapchain = nullptr;
     DkImage swapImages[2];
     u32 windowWidth = 1280, windowHeight = 720;
@@ -228,6 +228,10 @@ struct DkDevice::Impl {
     std::vector<DkMemBlock> imageChunks;              // bump allocator for images (never freed, as upstream)
     u32 imageChunkUsed = 0;
     struct Frame {
+        // its own command buffer: a frame's command memory is reused only after its fence (with one buffer for
+        // both frames, the next frame's commands overwrote the previous one's while the GPU ran them: a queue fault
+        // a few seconds in, gone when every command was waited for)
+        DkCmdBuf cmd = nullptr;
         DkMemBlock ring = nullptr;
         u8* ringCpu = nullptr;
         DkGpuAddr ringGpu = 0;
@@ -296,7 +300,20 @@ struct DkDevice::Impl {
     bool UploadLevels(Tex& tex, const DecodedTexture& dt);
     u32 Sampler(const u32* ts);
     void WriteScreenshot(const Target& bb);
+    // diag: submit, wait, and log the first operation after which the queue is in its error state
+    bool sync = false, faulted = false;
+    void Check(const char* what, u32 a = 0, u32 b = 0, u32 c = 0);
 };
+
+void DkDevice::Impl::Check(const char* what, u32 a, u32 b, u32 c) {
+    if (!sync || faulted || !recording) return;
+    Submit();
+    dkQueueWaitIdle(queue);
+    if (dkQueueIsInErrorState(queue)) {
+        faulted = true;
+        Log("diag: GPU queue error after %s (%u %u %u)", what, a, b, c);
+    }
+}
 
 DkDevice::DkDevice() : impl_(std::make_unique<Impl>()) { impl_->self = this; }
 
@@ -305,7 +322,7 @@ DkDevice::~DkDevice() {
     if (!d.device) return;
     dkQueueWaitIdle(d.queue);
     dkSwapchainDestroy(d.swapchain);
-    dkCmdBufDestroy(d.cmd);
+    for (auto& f : d.frames) dkCmdBufDestroy(f.cmd);
     dkQueueDestroy(d.queue);
     for (auto& f : d.frames) {
         for (DkMemBlock m : f.cmdChunks) dkMemBlockDestroy(m);
@@ -416,7 +433,8 @@ bool DkDevice::Impl::Init(u32 width, u32 height, std::string& error) {
     dkCmdBufMakerDefaults(&cm, device);
     cm.userData = this;
     cm.cbAddMem = &Impl::AddCmdMemory;
-    cmd = dkCmdBufCreate(&cm);
+    for (auto& f : frames) f.cmd = dkCmdBufCreate(&cm);
+    cmd = frames[slot].cmd;
     // the swap chain
     DkImageLayout layout;
     MakeLayout(layout, DkImageFormat_RGBA8_Unorm,
@@ -533,6 +551,7 @@ void DkDevice::Impl::Begin() {
     if (recording) return;
     Frame& f = frames[slot];
     if (f.submitted) dkFenceWait(&f.fence, -1);       // (the GPU is done with this slot's memory)
+    cmd = f.cmd;
     f.submitted = false;
     f.ringUsed = 0;
     f.cmdChunksUsed = 0;
@@ -763,6 +782,7 @@ bool DkDevice::Impl::UploadLevels(Tex& tex, const DecodedTexture& dt) {
         w = std::max(1u, w / 2), h = std::max(1u, h / 2);
     }
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);   // (the copies done before any sampling)
+    Check("texture upload", dt.width, dt.height, u32(dt.kind) * 100 + std::max(levels, 1u));
     if (!tex.made) tex.imageId = NewImageDescriptor(tex.image);
     else WriteImageDescriptor(tex.imageId, tex.image);
     tex.made = true;
@@ -831,6 +851,7 @@ u32 DkDevice::Impl::Yuy2Texture(Resource& r) {
         const DkCopyBuf cb{gpu, 0, 0};
         dkCmdBufCopyBufferToImage(cmd, &cb, &view, &rect, 0);
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        Check("yuy2 upload", w, h);
     }
     return tex.imageId;
 }
@@ -862,6 +883,11 @@ u32 DkDevice::Impl::Sampler(const u32* ts) {
 
 void DkDevice::RequestScreenshot(const std::string& path) { impl_->screenshot = path; }
 
+void DkDevice::SetDiagnostics(bool on) {
+    diagnostics_ = on;
+    impl_->sync = on;
+}
+
 void DkDevice::WaitIdle() {
     if (impl_->queue) dkQueueWaitIdle(impl_->queue);
 }
@@ -887,6 +913,7 @@ void DkDevice::Clear(u32 count, const D3DRECT* rects, u32 flags, u32 color, f32 
     if (whole) {
         if (colour) dkCmdBufClearColorFloat(d.cmd, 0, DkColorMask_RGBA, c[0], c[1], c[2], c[3]);
         if (depth) dkCmdBufClearDepthStencil(d.cmd, (flags & 1) != 0, z, (flags & 2) ? 0xFF : 0, u8(stencil));
+        d.Check("whole clear", flags, ct->physicalWidth, ct->physicalHeight);
         return;
     }
     if (!colour && !depth) return;
@@ -926,11 +953,12 @@ void DkDevice::Clear(u32 count, const D3DRECT* rects, u32 flags, u32 color, f32 
     dkCmdBufBindVtxAttribState(d.cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(d.cmd, nullptr, 0);
     dkCmdBufDraw(d.cmd, DkPrimitive_TriangleStrip, 4, 1, 0, 0);
+    d.Check("rect clear", flags);
 }
 
 void DkDevice::Swap(u32 flags) {
     Impl& d = *impl_;
-    if (diagnostics_ && d.device && renderTarget) {   // (before the base: Clear records into the library state)
+    if (false && diagnostics_ && d.device && renderTarget) {   // (the red test rect; the clear path is verified)
         Resource* target = renderTarget;
         renderTarget = backBuffer();
         const D3DRECT r{0, 0, s32(backBuffer()->width / 2), s32(backBuffer()->height / 2)};
@@ -944,6 +972,7 @@ void DkDevice::Swap(u32 flags) {
     if (!bb) return;
     d.Begin();
     if (!d.screenshot.empty()) d.WriteScreenshot(*bb);
+    d.Check("screenshot / before present", swaps_);
     // The presentation: the swap chain image cleared to black, the back buffer drawn into the largest rectangle of
     // its own shape that fits, centred, with the chosen filter.
     const int image = dkQueueAcquireImage(d.queue, d.swapchain);
@@ -1277,6 +1306,7 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
     dkCmdBufBindVtxBuffer(d.cmd, 0, vgpu, vbytes);
     dkCmdBufBindIdxBuffer(d.cmd, DkIdxFormat_Uint32, igpu);
     dkCmdBufDrawIndexed(d.cmd, topo, u32(d.idx.size()), 1, 0, 0, 0);
+    d.Check("draw", draws_, fvf, primitive);
     ++draws_;
 }
 

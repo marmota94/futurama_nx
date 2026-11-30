@@ -35,10 +35,9 @@ public:
     // The next Swap also writes the back buffer (physical size, before the presentation's scaling) to `path` as a
     // 32-bit TGA (the port's screenshots: remote checks with nobody at the Switch, the trainer's screenshot key).
     void RequestScreenshot(const std::string& path);
-    // Bring-up checks: the first frames' draws logged (format, primitive, state, first vertex) and a red rectangle
-    // cleared into the back buffer's top-left quarter before every Swap (the clear, presentation and readback paths
-    // without the game's draws).
-    void SetDiagnostics(bool on) { diagnostics_ = on; }
+    // Bring-up checks: the first frames' draws logged (format, primitive, state, first vertex), and every upload,
+    // clear and draw submitted and waited for, so the first one after which the GPU queue faults is logged (slow).
+    void SetDiagnostics(bool on);
     // Waits for the GPU (before quitting).
     void WaitIdle();
 
