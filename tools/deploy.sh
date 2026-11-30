@@ -11,6 +11,8 @@
 #   --ftp       upload over FTP instead (port 5000, e.g. ftpd / sys-ftpd), no launch, no stdout
 #   --wait N    stop listening to the app's stdout after N seconds (default: until the app quits)
 #   --autotest S  a test script for the run (src/nx/NxAutotest.h), e.g. shot_every:120,press:600:START,quit:1800
+#   --last      no dev loop in this run: it ends in the menu (the Switch handed back)
+#   --diag      the renderer's bring-up checks (DkDevice::SetDiagnostics)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,16 +21,24 @@ ELF="$ROOT/build/nx/futurama_nx.elf"
 IP="192.168.1.107"
 FTP=0
 WAIT=0
-ARGS=()
+AUTOTEST=""
+LAST=""
+DIAG=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ftp) FTP=1 ;;
         --wait) WAIT="$2"; shift ;;
-        --autotest) ARGS=(--args "autotest=$2"); shift ;;
+        --autotest) AUTOTEST="autotest=$2"; shift ;;
+        --last) LAST="nodevloop" ;;
+        --diag) DIAG="diag" ;;
         *) IP="$1" ;;
     esac
     shift
 done
+
+ARGS=()
+extra="$(echo "$AUTOTEST $LAST $DIAG" | xargs)"
+[[ -n "$extra" ]] && ARGS=(--args "$extra")
 
 [[ -f "$NRO" ]] || { echo "$NRO missing: run tools/build.sh first" >&2; exit 1; }
 mkdir -p "$ROOT/build/deployed"

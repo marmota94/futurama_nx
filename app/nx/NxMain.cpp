@@ -92,7 +92,11 @@ int main(int argc, char** argv) {
     if (appletGetAppletType() != AppletType_Application)
         nx::Log("warning: not in title takeover (applet mode has little memory): hold R when starting a game");
     LogMemory("start");
-    if (nx::ReadDevLoopConfig().enabled) nx::DevLoopStart();
+    // (the argument nodevloop: no dev loop this run, so it ends in the menu - the Switch handed back)
+    bool devLoop = nx::ReadDevLoopConfig().enabled;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "nodevloop") devLoop = false;
+    if (devLoop) nx::DevLoopStart();
     auto finish = [&](int rc) {
         nx::DevLoopStop();
         nx::LogClose();
@@ -132,6 +136,8 @@ int main(int argc, char** argv) {
 
     // ---- the device (the canvas 640 x 480: 4:3, the original's; the widescreen option is M6) ----
     nx::DkDevice device;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "diag") device.SetDiagnostics(true), nx::Log("diagnostics on");
     ni::ScreenCanvas::width = 640;
     device.SetCanvasSize(640, ni::ScreenCanvas::kHeight);
     device.SetRenderScale(0);                         // auto: the swap chain's 4:3 rectangle (960 x 720 handheld)
@@ -218,6 +224,17 @@ int main(int argc, char** argv) {
     }
     device.WaitIdle();
     LogMemory("end");
+    // (a scripted run that ended with the dev loop on: wait for the next build instead of quitting to the menu,
+    // so the next test needs nobody at the Switch)
+    if (autotest.Quit(u32(f)) && !nx::DevLoopPending()) {
+        const nx::DevLoopConfig loop = nx::ReadDevLoopConfig();
+        if (loop.enabled && devLoop) {
+            nx::Log("waiting %.0f s for the next build", loop.waitSeconds);
+            const u64 start = armGetSystemTick();
+            while (appletMainLoop() && !nx::DevLoopPending() && Seconds(armGetSystemTick() - start) < loop.waitSeconds)
+                svcSleepThread(100000000);
+        }
+    }
     nx::Log("%d frames", f);
     return finish(0);
 }

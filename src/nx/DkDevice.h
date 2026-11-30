@@ -35,6 +35,10 @@ public:
     // The next Swap also writes the back buffer (physical size, before the presentation's scaling) to `path` as a
     // 32-bit TGA (the port's screenshots: remote checks with nobody at the Switch, the trainer's screenshot key).
     void RequestScreenshot(const std::string& path);
+    // Bring-up checks: the first frames' draws logged (format, primitive, state, first vertex) and a red rectangle
+    // cleared into the back buffer's top-left quarter before every Swap (the clear, presentation and readback paths
+    // without the game's draws).
+    void SetDiagnostics(bool on) { diagnostics_ = on; }
     // Waits for the GPU (before quitting).
     void WaitIdle();
 
@@ -47,6 +51,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     u32 draws_ = 0;
+    bool diagnostics_ = false;
+    u32 swaps_ = 0;
     void Draw(u32 primitive, const u16* list, u32 count, u32 start);
 };
 

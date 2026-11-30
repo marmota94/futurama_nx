@@ -698,7 +698,7 @@ void DkDevice::Impl::DrawQuad(const QuadCB& q, const DkShader& fragment, u32 ima
 void DkDevice::Impl::WriteScreenshot(const Target& bb) {
     const u32 w = bb.physicalWidth, h = bb.physicalHeight, bytes = w * h * 4;
     DkGpuAddr gpu;
-    u8* p = Reserve(bytes, 256, gpu);
+    const u8* p = Reserve(bytes, 256, gpu);
     if (!p) return;
     DkImageView view;
     dkImageViewDefaults(&view, &bb.image);
@@ -706,8 +706,11 @@ void DkDevice::Impl::WriteScreenshot(const Target& bb) {
     const DkCopyBuf dst{gpu, 0, 0};
     Barrier(true);
     dkCmdBufCopyImageToBuffer(cmd, &view, &rect, &dst, 0);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);   // (the copy in RAM, not in the GPU's L2)
     Submit();
     dkQueueWaitIdle(queue);
+    u32 lit = 0;                                      // (pixels that are not black: a quick check in the log)
+    for (u32 i = 0; i < w * h; i += 7) lit += (p[i * 4] | p[i * 4 + 1] | p[i * 4 + 2]) != 0;
     std::FILE* f = std::fopen(screenshot.c_str(), "wb");
     if (f) {
         const u8 header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, u8(w), u8(w >> 8), u8(h), u8(h >> 8), 32, 0x28};
@@ -720,7 +723,7 @@ void DkDevice::Impl::WriteScreenshot(const Target& bb) {
             std::fwrite(row.data(), 1, row.size(), f);
         }
         std::fclose(f);
-        Log("screenshot: %s (%ux%u)", screenshot.c_str(), w, h);
+        Log("screenshot: %s (%ux%u, %u of %u samples not black)", screenshot.c_str(), w, h, lit, (w * h + 6) / 7);
     }
     screenshot.clear();
 }
@@ -926,8 +929,16 @@ void DkDevice::Clear(u32 count, const D3DRECT* rects, u32 flags, u32 color, f32 
 }
 
 void DkDevice::Swap(u32 flags) {
-    XD3DDevice::Swap(flags);
     Impl& d = *impl_;
+    if (diagnostics_ && d.device && renderTarget) {   // (before the base: Clear records into the library state)
+        Resource* target = renderTarget;
+        renderTarget = backBuffer();
+        const D3DRECT r{0, 0, s32(backBuffer()->width / 2), s32(backBuffer()->height / 2)};
+        Clear(1, &r, 0xF0, 0xFFFF0000u, 1.0f, 0);
+        renderTarget = target;
+    }
+    XD3DDevice::Swap(flags);
+    ++swaps_;
     if (!d.device) return;
     Impl::Target* bb = d.ColorTarget(backBuffer());
     if (!bb) return;
@@ -1067,6 +1078,17 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
     default: NotPorted("DkDevice: a primitive type (line loops, quad strips)"); return;
     }
     if (d.idx.empty()) return;
+    if (diagnostics_ && swaps_ < 3) {
+        const f32* p = d.verts[0].pos;
+        Log("diag draw %u: frame %u fvf 0x%x prim %u count %u verts %u target %s %ux%u vp %u,%u %ux%u z %u zw %u "
+            "cull 0x%x cw 0x%x blend %u alphatest %u colorop0 %u tex0 %s v0 (%.2f %.2f %.4f %.4f)",
+            draws_, swaps_, fvf, primitive, count, n, renderTarget == backBuffer() ? "back" : "other",
+            renderTarget ? renderTarget->width : 0, renderTarget ? renderTarget->height : 0, viewport.X, viewport.Y,
+            viewport.Width, viewport.Height, renderState[RS_ZENABLE], renderState[RS_ZWRITEENABLE],
+            renderState[RS_CULLMODE], renderState[RS_COLORWRITEENABLE], renderState[RS_ALPHABLENDENABLE],
+            renderState[RS_ALPHATESTENABLE], textureState[0][TSS_COLOROP], textures[0] ? "yes" : "no", p[0], p[1],
+            p[2], p[3]);
+    }
     Impl::Target* ct = d.ColorTarget(renderTarget);
     Impl::Target* dt = d.DepthTarget(depthStencil);
     if (!ct) return;

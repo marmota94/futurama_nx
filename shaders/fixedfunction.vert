@@ -1,7 +1,7 @@
 #version 460
 // The D3D8 fixed-function vertex stage: base/src/render/xd3d/fixedfunction.hlsl VSMain, line for line. Row vectors
-// (v * M with row_major matrices: the HLSL's mul(v, M)). The only addition: clip y is negated at the end, because
-// deko3d's upper-left origin takes NDC y = -1 as the top row (as Vulkan) where D3D takes +1.
+// (v * M with row_major matrices: the HLSL's mul(v, M)). Clip space is D3D's as is: the device is made with
+// DkDeviceFlags_OriginUpperLeft and DepthZeroToOne (seen on the Switch: NDC y = +1 is the top row, as in D3D).
 #include "draw.glsl"
 
 layout(location = 0) in vec4 inPos;
@@ -139,5 +139,5 @@ void main() {
     oT1 = TexCoord(1, uv, pv, nv);
     oT2 = TexCoord(2, uv, pv, nv);
     oT3 = TexCoord(3, uv, pv, nv);
-    gl_Position = vec4(pos.x, -pos.y, pos.z, pos.w);
+    gl_Position = pos;
 }
