@@ -146,9 +146,11 @@ target_include_directories(fut_core PUBLIC "${FUT_BASE_DIR}/src")
 add_library(fut_nx STATIC
     src/nx/NxLog.cpp
     src/nx/NxLauncher.cpp
+    src/nx/NxDevLoop.cpp
 )
 target_include_directories(fut_nx PUBLIC src)
-target_link_libraries(fut_nx PUBLIC fut_core)
+find_package(ZLIB REQUIRED)                       # (portlibs: the dev loop's nxlink transfers)
+target_link_libraries(fut_nx PUBLIC fut_core ZLIB::ZLIB)
 
 add_executable(futurama_nx
     app/nx/NxMain.cpp

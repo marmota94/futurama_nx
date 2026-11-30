@@ -6,7 +6,10 @@
 # The .nro lands at sdmc:/switch/futurama_nx/futurama_nx.nro (netloader paths are relative to sdmc:/switch/) and
 # starts at once; its log also stays in sdmc:/switch/futurama_nx/log.txt. The .elf of every deployed build is kept
 # in build/deployed/ for crash reports: aarch64-none-elf-addr2line -e build/deployed/<time>.elf <pc>.
-#   --ftp   upload over FTP instead (port 5000, e.g. ftpd / sys-ftpd), no launch, no stdout
+# The app's dev loop (src/nx/NxDevLoop.h, on when sdmc:/switch/futurama_nx/devloop.txt exists) speaks the same
+# protocol: while the previous build waits, it takes the new one and starts it, so no one has to open the netloader.
+#   --ftp       upload over FTP instead (port 5000, e.g. ftpd / sys-ftpd), no launch, no stdout
+#   --wait N    stop listening to the app's stdout after N seconds (default: until the app quits)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,11 +17,14 @@ NRO="$ROOT/build/nx/futurama_nx.nro"
 ELF="$ROOT/build/nx/futurama_nx.elf"
 IP="192.168.1.107"
 FTP=0
-for a in "$@"; do
-    case "$a" in
+WAIT=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --ftp) FTP=1 ;;
-        *) IP="$a" ;;
+        --wait) WAIT="$2"; shift ;;
+        *) IP="$1" ;;
     esac
+    shift
 done
 
 [[ -f "$NRO" ]] || { echo "$NRO missing: run tools/build.sh first" >&2; exit 1; }
@@ -28,6 +34,9 @@ cp "$ELF" "$ROOT/build/deployed/$(date +%Y%m%d-%H%M%S).elf"
 if [[ $FTP -eq 1 ]]; then
     curl --ftp-create-dirs -T "$NRO" "ftp://$IP:5000/switch/futurama_nx/"
 else
-    # (unbuffered: the app's output shows as it comes, and none is lost if nxlink is killed)
-    stdbuf -o0 -e0 nxlink -a "$IP" -p futurama_nx/futurama_nx.nro -s "$NRO"
+    # (unbuffered: the app's output shows as it comes, and none is lost if nxlink is killed; the timeout is on nxlink
+    # itself, so no nxlink outlives the script and keeps port 28771)
+    limit=()
+    [[ "$WAIT" != 0 ]] && limit=(timeout -k 5 "$WAIT")
+    "${limit[@]}" stdbuf -o0 -e0 nxlink -a "$IP" -r 5 -p futurama_nx/futurama_nx.nro -s "$NRO"
 fi

@@ -139,8 +139,12 @@ default.xbe: 2973696 bytes, loaded as the game image
 read 60 MB of FutPAL04.img (62 MB) in 0.79 s: 75.9 MB/s
 ```
 
-Open: only the first `nxlink` send after the netloader is opened by hand works. After the app closes, port 28280
-answers again but `nxlink` hangs before sending. Unattended testing needs a fix for this (see M1).
+Unattended testing: the menu's netloader answers on port 28280 even when its screen is not open, but only reads a
+transfer while someone has pressed Y; `nxlink` then blocks waiting for its reply. So the app takes new builds itself:
+`src/nx/NxDevLoop.cpp` listens on 28280 with the netloader protocol, writes the `.nro`, sets it as the next load
+(`envSetNextLoad`, with the nxlink host argument) and quits into it. On only while
+`sdmc:/switch/futurama_nx/devloop.txt` exists (it holds the wait in seconds before the app quits to the menu); the
+port accepts code from the whole network. Needs one launch by hand per session. Not yet run on the Switch.
 
 Work:
 

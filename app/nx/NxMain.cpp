@@ -1,9 +1,11 @@
 // futurama_nx, M0 (toolchain and test loop): no game yet. The .nro brings up the console text screen, stdout over
 // nxlink and log.txt, then checks what M1 builds on: the process's memory (title takeover or applet mode), the disc
 // on the SD card (NxLauncher.h), its default.xbe loaded as the game image (core/XbeImage.h) and the archives the Vfs
-// mounts, with the read speed of the SD card. It closes itself after 5 s (+ sooner).
+// mounts, with the read speed of the SD card. It closes itself after 5 s (+ sooner), or with the dev loop on
+// (NxDevLoop.h) when the next build arrives.
 #include "core/XbeImage.h"
 #include "core/fs/Vfs.h"
+#include "nx/NxDevLoop.h"
 #include "nx/NxLauncher.h"
 #include "nx/NxLog.h"
 
@@ -126,18 +128,23 @@ int main(int, char**) {
     nx::LogOpen();
 
     const bool ok = Check();
-    // (auto close: the test loop runs with nobody at the Switch, so the app never waits for a button; + quits early)
-    constexpr double kCloseAfter = 5.0;
-    nx::Log("M0 checks %s. Closing in %.0f s (+ closes now).", ok ? "passed" : "failed", kCloseAfter);
-    nx::LogClose();                                   // (log.txt complete before the wait)
+    // auto close: nobody is at the Switch during tests, so the app never waits for a button (+ quits early). With
+    // the dev loop on (NxDevLoop.h) it waits for the next build instead, and quits into it when it arrives.
+    const nx::DevLoopConfig devLoop = nx::ReadDevLoopConfig();
+    const double closeAfter = devLoop.enabled ? devLoop.waitSeconds : 5.0;
+    if (devLoop.enabled) nx::DevLoopStart();
+    nx::Log("M0 checks %s. Closing in %.0f s (+ closes now).", ok ? "passed" : "failed", closeAfter);
     consoleUpdate(nullptr);
 
     const u64 start = armGetSystemTick();
-    while (appletMainLoop() && Seconds(armGetSystemTick() - start) < kCloseAfter) {
+    while (appletMainLoop() && Seconds(armGetSystemTick() - start) < closeAfter && !nx::DevLoopPending()) {
         padUpdate(&pad);
         if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
         consoleUpdate(nullptr);
     }
+    if (nx::DevLoopPending()) nx::Log("closing: starting the new build");
+    nx::DevLoopStop();
+    nx::LogClose();
 
     socketExit();
     consoleExit(nullptr);
