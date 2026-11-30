@@ -158,6 +158,7 @@ add_library(fut_nx STATIC
     src/nx/NxDevLoop.cpp
     src/nx/NxGamepads.cpp
     src/nx/NxAutotest.cpp
+    src/nx/NxTrainer.cpp
     src/nx/DkDevice.cpp
     ${FUT_KEPT_SOURCES}
 )
@@ -167,7 +168,7 @@ target_link_libraries(fut_nx PUBLIC fut_core ZLIB::ZLIB deko3d)
 
 # The shaders (shaders/*.vert / *.frag, GLSL for uam) as romfs:/shaders/<name>.dksh.
 dkp_add_asset_target(futurama_nx_romfs "${CMAKE_CURRENT_BINARY_DIR}/romfs")
-foreach(shader fixedfunction.vert fixedfunction.frag quad.vert clear.frag blit.frag)
+foreach(shader fixedfunction.vert fixedfunction.frag quad.vert clear.frag blit.frag overlay.vert overlay.frag)
     string(REGEX MATCH "[a-z]+$" stage "${shader}")
     string(REPLACE "." "_" name "${shader}")
     set(inlined "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}")

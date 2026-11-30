@@ -15,6 +15,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace fut::nx {
 
@@ -32,14 +33,32 @@ public:
     void SetRenderScale(double factor);
     double RenderScale() const;
     u32 draws() const { return draws_; }
-    // The next Swap also writes the back buffer (physical size, before the presentation's scaling) to `path` as a
-    // 32-bit TGA (the port's screenshots: remote checks with nobody at the Switch, the trainer's screenshot key).
+    // The next Swap also writes the presented image (the swap chain's size: the game's picture scaled into it, the
+    // overlay on top) to `path` as a 32-bit TGA (the port's screenshots: remote checks with nobody at the Switch,
+    // the trainer's screenshot key).
     void RequestScreenshot(const std::string& path);
     // Bring-up checks: the first frames' draws logged (format, primitive, state, first vertex), and every upload,
     // clear and draw submitted and waited for, so the first one after which the GPU queue faults is logged (slow).
     void SetDiagnostics(bool on);
     // Waits for the GPU (before quitting).
     void WaitIdle();
+
+    // ---- the port's own drawing (the trainer, the perf overlay: NxTrainer.h) ----
+    // Quads in the swap chain's pixels (top-left origin), drawn over the presented image at the next Swap or
+    // Present, then forgotten. Colours are 0xRRGGBBAA. Text: libnx's console font, 8 x 8 glyphs times `scale`.
+    void OverlayRect(f32 x, f32 y, f32 w, f32 h, u32 rgba);
+    void OverlayText(f32 x, f32 y, f32 scale, u32 rgba, std::string_view text);
+    void OverlayClear();                              // (what was added since the last Swap / Present)
+    u32 WindowWidth() const;
+    u32 WindowHeight() const;
+    // The last back buffer presented again with the overlay, without a game frame (the game paused).
+    void Present();
+    // Every game draw with its polygons as lines (the trainer's wireframe).
+    void SetWireframe(bool on) { wireframe_ = on; }
+    bool Wireframe() const { return wireframe_; }
+    // The GPU time of the last finished frame (its first command to its presentation), ms; image memory in use.
+    double GpuMilliseconds() const;
+    u64 ImageBytes() const;
 
     void Clear(u32 count, const render::xd3d::D3DRECT* rects, u32 flags, u32 color, f32 z, u32 stencil) override;
     void Swap(u32 flags) override;
@@ -51,6 +70,7 @@ private:
     std::unique_ptr<Impl> impl_;
     u32 draws_ = 0;
     bool diagnostics_ = false;
+    bool wireframe_ = false;
     u32 swaps_ = 0;
     void Draw(u32 primitive, const u16* list, u32 count, u32 start);
 };

@@ -48,6 +48,11 @@ struct QuadCB {                                       // shaders/quad.vert
     f32 rect[4], color[4], z[4];
 };
 
+struct OverlayVertex {                                // shaders/overlay.vert (pixels, atlas uv, colour)
+    f32 x, y, u, v;
+    u32 rgba;                                         // (R in the lowest byte: the attribute reads 4 x unorm8)
+};
+
 struct CVertex {                                      // the canonical vertex the attributes read (124 bytes)
     f32 pos[4], nrm[3], d0[4], d1[4], uv[4][4];
 };
@@ -188,6 +193,12 @@ bool DecodeXboxTexels(const Resource& r, DecodedTexture& out) {
     return true;
 }
 
+}  // namespace
+
+extern "C" const u8 default_font_bin[];               // (libnx: the console's font, the overlay's glyphs)
+
+namespace {
+
 void DebugCallback(void*, const char* context, DkResult result, const char* message) {
     Log("deko3d: %s: %s (result %d)", context ? context : "", message ? message : "", int(result));
 }
@@ -273,6 +284,18 @@ struct DkDevice::Impl {
     std::vector<CVertex> verts;
     std::vector<u32> idx;
     std::string screenshot;
+    // the overlay: its shaders, its uniform (the screen size), the font atlas, this frame's quads
+    DkShader overlayVs, overlayFs;
+    DkGpuAddr overlayUbo = 0;
+    u32 overlayUboSize = 0;
+    u32 atlasImage = kImageWhite;
+    std::vector<OverlayVertex> overlay;
+    void DrawOverlay();
+    // GPU time: a timestamp at a frame's first command and before its presentation, per frame slot
+    DkMemBlock timeMem = nullptr;
+    double gpuMs = 0;
+    u64 imageBytes = 0;
+    void ReadFrameTime(u32 slotIndex);
 
     bool Init(u32 width, u32 height, std::string& error);
     bool LoadShader(DkShader& shader, const char* path, u32& codeOffset, std::string& error);
@@ -335,6 +358,7 @@ DkDevice::~DkDevice() {
     }
     for (DkMemBlock m : d.imageChunks) dkMemBlockDestroy(m);
     dkMemBlockDestroy(d.descMem);
+    if (d.timeMem) dkMemBlockDestroy(d.timeMem);
     dkMemBlockDestroy(d.uniformMem);
     dkMemBlockDestroy(d.codeMem);
     dkDeviceDestroy(d.device);
@@ -403,16 +427,26 @@ bool DkDevice::Impl::Init(u32 width, u32 height, std::string& error) {
         !LoadShader(fs, "romfs:/shaders/fixedfunction.frag.dksh", code, error) ||
         !LoadShader(quadVs, "romfs:/shaders/quad.vert.dksh", code, error) ||
         !LoadShader(clearFs, "romfs:/shaders/clear.frag.dksh", code, error) ||
-        !LoadShader(blitFs, "romfs:/shaders/blit.frag.dksh", code, error))
+        !LoadShader(blitFs, "romfs:/shaders/blit.frag.dksh", code, error) ||
+        !LoadShader(overlayVs, "romfs:/shaders/overlay.vert.dksh", code, error) ||
+        !LoadShader(overlayFs, "romfs:/shaders/overlay.frag.dksh", code, error))
         return false;
     // the uniform buffers (written in command order with dkCmdBufPushConstants)
     drawUboSize = (sizeof(DrawCB) + DK_UNIFORM_BUF_ALIGNMENT - 1) & ~(DK_UNIFORM_BUF_ALIGNMENT - 1);
     quadUboSize = (sizeof(QuadCB) + DK_UNIFORM_BUF_ALIGNMENT - 1) & ~(DK_UNIFORM_BUF_ALIGNMENT - 1);
-    dkMemBlockMakerDefaults(&mm, device, (drawUboSize + quadUboSize + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1));
+    overlayUboSize = DK_UNIFORM_BUF_ALIGNMENT;
+    dkMemBlockMakerDefaults(&mm, device, (drawUboSize + quadUboSize + overlayUboSize + DK_MEMBLOCK_ALIGNMENT - 1) &
+                                         ~(DK_MEMBLOCK_ALIGNMENT - 1));
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     uniformMem = dkMemBlockCreate(&mm);
     drawUbo = dkMemBlockGetGpuAddr(uniformMem);
     quadUbo = drawUbo + drawUboSize;
+    overlayUbo = quadUbo + quadUboSize;
+    // the frames' timestamps (two reports of 16 bytes per frame slot)
+    dkMemBlockMakerDefaults(&mm, device, DK_MEMBLOCK_ALIGNMENT);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    timeMem = dkMemBlockCreate(&mm);
+    std::memset(dkMemBlockGetCpuAddr(timeMem), 0, DK_MEMBLOCK_ALIGNMENT);
     // the descriptor sets
     const u32 imageBytes = kMaxImages * sizeof(DkImageDescriptor), samplerBytes = kMaxSamplers * sizeof(DkSamplerDescriptor);
     dkMemBlockMakerDefaults(&mm, device, (imageBytes + samplerBytes + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1));
@@ -443,7 +477,8 @@ bool DkDevice::Impl::Init(u32 width, u32 height, std::string& error) {
     // the swap chain
     DkImageLayout layout;
     MakeLayout(layout, DkImageFormat_RGBA8_Unorm,
-               DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression, width, height, 1);
+               DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine, width, height, 1);
+    // (not compressed: the screenshots copy the presented image, overlay included, out with the copy engine)
     const DkImage* list[2] = {&swapImages[0], &swapImages[1]};
     for (DkImage& img : swapImages)
         if (!AllocImage(img, layout)) {
@@ -465,6 +500,27 @@ bool DkDevice::Impl::Init(u32 width, u32 height, std::string& error) {
             error = "deko3d: the white texture could not be made";
             return false;
         }
+    }
+    {   // the overlay's font atlas: libnx's console font (256 glyphs of 16 x 16, 1 bit, rows of 2 bytes, little-endian, the
+        // high bit the left pixel, as seen on the Switch; an 8 x 8 font drawn at twice its size) sampled
+        // to 8 x 8, 16 x 16 glyphs in 128 x 128; glyph 0 solid
+        Tex& atlas = textures[reinterpret_cast<const Resource*>(&atlasImage)];
+        DecodedTexture dt;
+        dt.width = dt.height = 128;
+        std::vector<u8> rgba(128 * 128 * 4, 0xFF);
+        for (u32 c = 0; c < 256; ++c)
+            for (u32 y = 0; y < 8; ++y)
+                for (u32 x = 0; x < 8; ++x) {
+                    const u8* row = default_font_bin + c * 32 + y * 2 * 2;
+                    const bool on = c == 0 || (((row[0] | row[1] << 8) >> ((7 - x) * 2)) & 1);
+                    rgba[(((c / 16) * 8 + y) * 128 + (c % 16) * 8 + x) * 4 + 3] = on ? 0xFF : 0;
+                }
+        dt.levels.push_back(std::move(rgba));
+        if (!UploadLevels(atlas, dt)) {
+            error = "deko3d: the overlay font could not be made";
+            return false;
+        }
+        atlasImage = atlas.imageId;
     }
     DkSampler s;
     dkSamplerDefaults(&s);
@@ -506,6 +562,7 @@ bool DkDevice::Impl::AllocImage(DkImage& image, const DkImageLayout& layout) {
     }
     dkImageInitialize(&image, &layout, imageChunks.back(), at);
     imageChunkUsed = u32(at + size);
+    imageBytes += size;
     return true;
 }
 
@@ -561,7 +618,10 @@ void DkDevice::Impl::RestartCommands() {
 void DkDevice::Impl::Begin() {
     if (recording) return;
     Frame& f = frames[slot];
-    if (f.submitted) dkFenceWait(&f.fence, -1);       // (the GPU is done with this slot's memory)
+    if (f.submitted) {
+        dkFenceWait(&f.fence, -1);                    // (the GPU is done with this slot's memory)
+        ReadFrameTime(slot);
+    }
     cmd = f.cmd;
     f.submitted = false;
     f.ringUsed = 0;
@@ -571,6 +631,13 @@ void DkDevice::Impl::Begin() {
     dkCmdBufBindSamplerDescriptorSet(cmd, samplerDescAddr, kMaxSamplers);
     descriptorsDirty = true;
     boundColor = boundDepth = nullptr;
+    if (timeMem) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(timeMem) + slot * 32);
+}
+
+void DkDevice::Impl::ReadFrameTime(u32 slotIndex) {
+    // (a report: the counter's value, then the timestamp; the frame's first report and the one before its present)
+    const u64* r = static_cast<const u64*>(dkMemBlockGetCpuAddr(timeMem)) + slotIndex * 4;
+    if (r[1] && r[3] > r[1]) gpuMs = double(dkTimestampToNs(r[3] - r[1])) / 1e6;
 }
 
 void DkDevice::Impl::Submit() {
@@ -976,12 +1043,16 @@ void DkDevice::Swap(u32 flags) {
     }
     XD3DDevice::Swap(flags);
     ++swaps_;
+    Present();
+}
+
+void DkDevice::Present() {
+    Impl& d = *impl_;
     if (!d.device) return;
     Impl::Target* bb = d.ColorTarget(backBuffer());
     if (!bb) return;
     d.Begin();
-    if (!d.screenshot.empty()) d.WriteScreenshot(*bb);
-    d.Check("screenshot / before present", swaps_);
+    d.Check("before present", swaps_);
     // The presentation: the swap chain image cleared to black, the back buffer drawn into the largest rectangle of
     // its own shape that fits, centred, with the chosen filter.
     const int image = dkQueueAcquireImage(d.queue, d.swapchain);
@@ -1000,7 +1071,10 @@ void DkDevice::Swap(u32 flags) {
     QuadCB q{};
     q.rect[0] = -1, q.rect[1] = 1, q.rect[2] = 1, q.rect[3] = -1;
     d.DrawQuad(q, d.blitFs, bb->imageId, d.filter == Filter::Nearest ? kSamplerNearestClamp : kSamplerLinearClamp);
+    d.DrawOverlay();
+    if (!d.screenshot.empty()) d.WriteScreenshot(window);   // (what the screen shows: the overlay too)
     Impl::Frame& f = d.frames[d.slot];
+    dkCmdBufReportCounter(d.cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(d.timeMem) + d.slot * 32 + 16);
     dkCmdBufSignalFence(d.cmd, &f.fence, true);
     dkQueueSubmitCommands(d.queue, dkCmdBufFinishList(d.cmd));
     dkQueuePresentImage(d.queue, d.swapchain, image);
@@ -1009,6 +1083,94 @@ void DkDevice::Swap(u32 flags) {
     d.boundColor = d.boundDepth = nullptr;
     d.slot = (d.slot + 1) % kFrames;
 }
+
+void DkDevice::Impl::DrawOverlay() {
+    if (overlay.empty()) return;
+    const u32 bytes = u32(overlay.size() * sizeof(OverlayVertex));
+    DkGpuAddr gpu;
+    u8* p = Reserve(bytes, 16, gpu);
+    if (!p) {
+        overlay.clear();
+        return;
+    }
+    std::memcpy(p, overlay.data(), bytes);
+    SetViewport(0, 0, f32(windowWidth), f32(windowHeight), 0, 1, windowWidth, windowHeight);
+    if (descriptorsDirty) dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors), descriptorsDirty = false;
+    const DkShader* shaders[2] = {&overlayVs, &overlayFs};
+    dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+    const f32 size[4] = {f32(windowWidth), f32(windowHeight), 0, 0};
+    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 2, overlayUbo, overlayUboSize);
+    dkCmdBufPushConstants(cmd, overlayUbo, overlayUboSize, 0, sizeof size, size);
+    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(atlasImage, kSamplerNearestClamp));
+    DkRasterizerState rs;
+    dkRasterizerStateDefaults(&rs);
+    rs.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cmd, &rs);
+    DkColorState cs;
+    dkColorStateDefaults(&cs);
+    dkColorStateSetBlendEnable(&cs, 0, true);
+    dkCmdBufBindColorState(cmd, &cs);
+    DkBlendState bs;
+    dkBlendStateDefaults(&bs);
+    dkBlendStateSetFactors(&bs, DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha, DkBlendFactor_One,
+                           DkBlendFactor_InvSrcAlpha);
+    dkBlendStateSetOps(&bs, DkBlendOp_Add, DkBlendOp_Add);
+    dkCmdBufBindBlendState(cmd, 0, &bs);
+    DkColorWriteState cw;
+    dkColorWriteStateDefaults(&cw);
+    dkCmdBufBindColorWriteState(cmd, &cw);
+    DkDepthStencilState ds;
+    dkDepthStencilStateDefaults(&ds);
+    ds.depthTestEnable = false, ds.depthWriteEnable = false;
+    dkCmdBufBindDepthStencilState(cmd, &ds);
+    static const DkVtxAttribState attribs[3] = {
+        {0, 0, offsetof(OverlayVertex, x), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0},
+        {0, 0, offsetof(OverlayVertex, u), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0},
+        {0, 0, offsetof(OverlayVertex, rgba), DkVtxAttribSize_4x8, DkVtxAttribType_Unorm, 0},
+    };
+    static const DkVtxBufferState buffer = {sizeof(OverlayVertex), 0};
+    dkCmdBufBindVtxAttribState(cmd, attribs, 3);
+    dkCmdBufBindVtxBufferState(cmd, &buffer, 1);
+    dkCmdBufBindVtxBuffer(cmd, 0, gpu, bytes);
+    dkCmdBufDraw(cmd, DkPrimitive_Triangles, u32(overlay.size()), 1, 0, 0);
+    overlay.clear();
+}
+
+namespace {
+
+// 0xRRGGBBAA as the vertex's bytes R, G, B, A (little-endian u32)
+u32 VertexColor(u32 rgba) { return __builtin_bswap32(rgba); }
+
+void Quad(std::vector<OverlayVertex>& out, f32 x, f32 y, f32 w, f32 h, f32 u0, f32 v0, f32 u1, f32 v1, u32 c) {
+    const OverlayVertex a{x, y, u0, v0, c}, b{x + w, y, u1, v0, c}, e{x + w, y + h, u1, v1, c}, d{x, y + h, u0, v1, c};
+    out.insert(out.end(), {a, b, e, a, e, d});
+}
+
+}  // namespace
+
+void DkDevice::OverlayRect(f32 x, f32 y, f32 w, f32 h, u32 rgba) {
+    // (glyph 0 of the atlas is solid: its centre texel)
+    Quad(impl_->overlay, x, y, w, h, 4 / 128.0f, 4 / 128.0f, 4 / 128.0f, 4 / 128.0f, VertexColor(rgba));
+}
+
+void DkDevice::OverlayText(f32 x, f32 y, f32 scale, u32 rgba, std::string_view text) {
+    const u32 c = VertexColor(rgba);
+    const f32 g = 8 * scale;
+    for (unsigned char ch : text) {
+        if (ch != ' ' && ch != 0) {
+            const f32 u = f32(ch % 16) * 8 / 128.0f, v = f32(ch / 16) * 8 / 128.0f;
+            Quad(impl_->overlay, x, y, g, g, u, v, u + 8 / 128.0f, v + 8 / 128.0f, c);
+        }
+        x += g;
+    }
+}
+
+void DkDevice::OverlayClear() { impl_->overlay.clear(); }
+
+u32 DkDevice::WindowWidth() const { return impl_->windowWidth; }
+u32 DkDevice::WindowHeight() const { return impl_->windowHeight; }
+double DkDevice::GpuMilliseconds() const { return impl_->gpuMs; }
+u64 DkDevice::ImageBytes() const { return impl_->imageBytes; }
 
 void DkDevice::SetFilter(Filter filter) { impl_->filter = filter; }
 
@@ -1278,7 +1440,8 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
                        u8(rs[RS_STENCILMASK]));
     DkRasterizerState rz;
     dkRasterizerStateDefaults(&rz);
-    rz.polygonModeFront = rz.polygonModeBack = rs[RS_FILLMODE] == 0x1B01 ? DkPolygonMode_Line : DkPolygonMode_Fill;
+    rz.polygonModeFront = rz.polygonModeBack =
+        rs[RS_FILLMODE] == 0x1B01 || wireframe_ ? DkPolygonMode_Line : DkPolygonMode_Fill;
     // CULLMODE 0x900 culls clockwise, 0x901 counter-clockwise triangles (screen space; FRONTFACE 0x901 swaps, L);
     // front = clockwise on screen, as D3D11Device's FrontCounterClockwise = FALSE
     const bool swap = rs[RS_FRONTFACE] == 0x901;

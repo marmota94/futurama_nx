@@ -8,6 +8,9 @@
 // Test support, for runs with nobody at the Switch: stdout over nxlink and log.txt (nx/NxLog.h), the dev loop that
 // takes the next build (nx/NxDevLoop.h: the game quits into it), scripted input / screenshots / quit
 // (nx/NxAutotest.h). Without a disc, the reason is shown on a text screen, which closes itself after 10 s.
+//
+// The trainer (nx/NxTrainer.h: hold - and press R) pauses the game, applies the game's own cheat codes, warps to a
+// level, and has the dev options (perf overlay, frame step, speed, wireframe, render scale, screenshots).
 #include "core/XbeImage.h"
 #include "core/fs/Vfs.h"
 #include "engine/ni/ScreenCanvas.h"
@@ -21,6 +24,7 @@
 #include "nx/NxGamepads.h"
 #include "nx/NxLauncher.h"
 #include "nx/NxLog.h"
+#include "nx/NxTrainer.h"
 #include "platform/sdl/MovieService.h"
 #include "platform/sdl/SdlSoundBackend.h"
 #include "render/nixbox/NiXBoxRenderer.h"
@@ -182,24 +186,31 @@ int main(int argc, char** argv) {
     sv.pal = vfs.IsPal();
     text::CreateAppFont(sv.readFile);
     game::app::App app(sv);
-    u64 base = armGetSystemTick();                    // (moved forward by the time spent suspended, below)
     app.qpc = 0;
     app.input.onRumble = [&](const input::Pad& p) { gamepads.SetMotors(p.Port(), p.motorLeft, p.motorRight); };
     if (!app.Init(nullptr)) return finish(Fail("App::Init failed"));
     LogMemory("after App::Init");
+    nx::Trainer trainer(app, device);
 
     // ---- the loop ----
-    u64 second = armGetSystemTick(), frameTicks = 0;
-    u32 framesThisSecond = 0, drawsAtSecond = 0;
+    // The game's clock (App::qpc) is its own: it advances with real time times the trainer's speed, stops while the
+    // game is paused (the trainer open, or Dev > pause: then ZR adds exactly one fixed step, 1/50 s PAL, 1/60 s
+    // NTSC), and leaves out the time out of focus (HOME, sleep: appletMainLoop blocks; App::Frame caps a long frame to
+    // six steps anyway; movies keep their own clock).
+    const u64 freq = armGetSystemTickFreq();
+    const u64 fixedStep = freq / (sv.pal ? 50 : 60) + 1;
+    u64 gameClock = 0, last = armGetSystemTick();
+    u64 second = last, frameTicks = 0;
+    u32 framesThisSecond = 0, drawsAtSecond = 0, drawsAtFrame = 0;
     s32 f = 0;
-    // HOME and sleep: appletMainLoop blocks while the game is out of focus (the default focus mode of an
-    // application suspends it); that time is taken out of the game's clock, so it resumes where it was (App::Frame
-    // caps a long frame to six steps anyway; movies keep their own clock).
     for (;; ++f) {
         const u64 before = armGetSystemTick();
         if (!appletMainLoop()) break;
-        if (const u64 away = armGetSystemTick() - before; Seconds(away) > 0.25) {
-            base += away;
+        const u64 now = armGetSystemTick();
+        u64 delta = now - last;
+        last = now;
+        if (const u64 away = now - before; Seconds(away) > 0.25) {
+            delta = delta > away ? delta - away : 0;
             nx::Log("resumed after %.1f s out of focus", Seconds(away));
         }
         if (nx::DevLoopPending()) {
@@ -210,12 +221,20 @@ int main(int argc, char** argv) {
             nx::Log("autotest: quit at frame %d", f);
             break;
         }
-        if (autotest.Active()) gamepads.Inject(autotest.Input(u32(f)));
+        if (autotest.Active()) gamepads.Inject(autotest.Input(u32(f))), gamepads.InjectRaw(autotest.RawInput(u32(f)));
         gamepads.Poll();
+        const nx::GameControl control = trainer.Update(gamepads);
         if (const std::string shot = autotest.Screenshot(u32(f)); !shot.empty()) device.RequestScreenshot(shot);
+        trainer.Draw();                               // (the overlay: drawn by this frame's Swap or Present)
         const u64 t0 = armGetSystemTick();
+        if (control.paused && !control.step) {        // the game paused: the last picture again, with the overlay
+            device.Present();
+            trainer.Timings(Seconds(delta), 0, 0);
+            continue;
+        }
+        gameClock += control.paused ? fixedStep : u64(double(delta) * control.speed);
         app.frame = f;
-        app.qpc = armGetSystemTick() - base;
+        app.qpc = gameClock;
         if (!app.Frame()) {                           // (the App quits: no context requested)
             nx::Log("the game quit at frame %d", f);
             break;
@@ -224,14 +243,17 @@ int main(int argc, char** argv) {
             soundDrop.clear();
             soundBackend.RenderFrames(25 * app.lastSteps, soundDrop);   // 800 samples per 1/60 s step
         }
-        frameTicks += armGetSystemTick() - t0;
+        const u64 t1 = armGetSystemTick();
+        trainer.Timings(Seconds(delta), Seconds(t1 - t0), device.draws() - drawsAtFrame);
+        drawsAtFrame = device.draws();
+        frameTicks += t1 - t0;
         ++framesThisSecond;
-        if (Seconds(armGetSystemTick() - second) >= 5.0) {
-            const double s = Seconds(armGetSystemTick() - second);
+        if (Seconds(t1 - second) >= 5.0) {
+            const double s = Seconds(t1 - second);
             nx::Log("frame %d: %.1f fps, %.2f ms per frame (game + render), %.0f draws per frame", f,
                     framesThisSecond / s, Seconds(frameTicks) * 1000.0 / std::max(framesThisSecond, 1u),
                     double(device.draws() - drawsAtSecond) / std::max(framesThisSecond, 1u));
-            second = armGetSystemTick(), frameTicks = 0, framesThisSecond = 0, drawsAtSecond = device.draws();
+            second = t1, frameTicks = 0, framesThisSecond = 0, drawsAtSecond = device.draws();
         }
     }
     device.WaitIdle();

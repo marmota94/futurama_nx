@@ -27,7 +27,12 @@ void NxGamepads::Poll() {
         }
         input::GamepadState s;
         const u64 b = padGetButtons(&pad);
-        if (port == 0) held_ = b, down_ = padGetButtonsDown(&pad);
+        if (port == 0) {
+            held_ = b | injectedRaw_;
+            down_ = padGetButtonsDown(&pad) | (injectedRaw_ & ~rawHeld_);
+            rawHeld_ = injectedRaw_;
+            injectedRaw_ = 0;
+        }
         auto bit = [&](u64 mask, u16 xbox) {
             if (b & mask) s.buttons |= xbox;
         };

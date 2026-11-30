@@ -219,6 +219,12 @@ level of each world.
 
 ### M3: dev tool / trainer
 
+State (2026-11-30): **done when met on the Switch** (scripted): hold - and press R opens the overlay menu (game
+paused), Cheats (Health 100, Invulnerable on applied through CheatRecorder::Apply), Dev (perf overlay, skip movie),
+Levels (warp from a level to Level 2-1 loaded it). Screenshots now copy the presented image, overlay included. Not
+done: hotkeys from config.ini (no config.ini yet); the level codes 9-11 show as "code N" (their carry text has no
+Level= line in the PAL image).
+
 The game already contains its cheat engine: `CheatRecorder::Apply(App&, index)` in `src/game/app/CheatCodes.cpp`
 (29 codes: 22 level warps, health 100, ammo 999, +5 lives, charge, invulnerability toggle, unlock-all extras,
 skip intermissions). The trainer calls it directly, so it changes no game logic and pokes no memory.

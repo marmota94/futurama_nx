@@ -5,6 +5,8 @@
 //   press <frame> <button> [<n>]    hold an Xbox button on port 0 for n frames (default 6): A B X Y BLACK WHITE LT RT
 //                                   START BACK UP DOWN LEFT RIGHT
 //   stick <frame> <x> <y> [<n>]     the left stick at (x, y) in -1..1 for n frames (default 30)
+//   switch <frame> <button> [<n>]   hold a Switch button (A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT) for n
+//                                   frames (default 6): the port's own keys (the trainer), not the game's pad
 //   quit <frame>                    the game quits (the log and the screenshots are complete)
 // Lines starting with # are comments.
 //
@@ -29,6 +31,7 @@ public:
     // This frame's scripted input (nothing pressed when none), screenshot (empty: none) and quit request.
     input::GamepadState Input(u32 frame) const;
     std::string Screenshot(u32 frame) const;
+    u64 RawInput(u32 frame) const;                    // (HidNpadButton_* bits)
     bool Quit(u32 frame) const { return active_ && quit_ && frame >= quitFrame_; }
 
 private:
@@ -40,6 +43,11 @@ private:
     u32 quitFrame_ = 0, shotEvery_ = 0;
     std::vector<u32> shots_;
     std::vector<Press> presses_;
+    struct RawPress {
+        u32 frame, frames;
+        u64 buttons;
+    };
+    std::vector<RawPress> raw_;
 };
 
 }  // namespace fut::nx

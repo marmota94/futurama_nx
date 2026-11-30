@@ -31,6 +31,8 @@ public:
     void SetMotors(u32 port, u16 left, u16 right);
     // A scripted test's input for port 0 (NxAutotest): merged into the next Poll's state.
     void Inject(const input::GamepadState& s) { injected_ = s, inject_ = true; }
+    // ... and raw Switch buttons for port 0 (HidNpadButton_*: what Held / Down report, the trainer's keys).
+    void InjectRaw(u64 buttons) { injectedRaw_ = buttons; }
 
 private:
     PadState pads_[4];
@@ -41,6 +43,7 @@ private:
     ButtonLayout layout_ = ButtonLayout::Switch;
     input::GamepadState injected_;
     bool inject_ = false;
+    u64 injectedRaw_ = 0, rawHeld_ = 0;
     HidVibrationDeviceHandle vibration_[4][2] = {};
     bool vibrationReady_[4] = {};
 };

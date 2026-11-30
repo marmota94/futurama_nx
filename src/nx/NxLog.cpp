@@ -11,8 +11,15 @@ namespace {
 
 std::FILE* file = nullptr;
 std::mutex lock;                                  // (the audio and movie threads log too, from M4)
+std::vector<std::string> tail;
+constexpr size_t kTail = 16;
 
 }  // namespace
+
+std::vector<std::string> LogTail() {
+    std::lock_guard<std::mutex> g(lock);
+    return tail;
+}
 
 void LogOpen() {
     std::lock_guard<std::mutex> g(lock);
@@ -27,8 +34,14 @@ void LogClose() {
 
 void LogV(const char* fmt, std::va_list args) {
     std::lock_guard<std::mutex> g(lock);
-    std::va_list copy;
+    std::va_list copy, line;
     va_copy(copy, args);
+    va_copy(line, args);
+    char text[160];
+    std::vsnprintf(text, sizeof text, fmt, line);
+    va_end(line);
+    if (tail.size() == kTail) tail.erase(tail.begin());
+    tail.emplace_back(text);
     std::vprintf(fmt, args);
     std::fputc('\n', stdout);
     std::fflush(stdout);

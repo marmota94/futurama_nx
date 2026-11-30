@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include <switch.h>
+
 namespace fut::nx {
 
 bool Autotest::Load(const std::string& path) {
@@ -52,6 +54,18 @@ void Autotest::LoadText(const std::string& script) {
                 if (!std::strcmp(arg, digital[i])) p.state.buttons = u16(1u << i), known = true;
             if (known) presses_.push_back(p);
             else Log("autotest line %u: unknown button %s", n, arg);
+        } else if (!std::strcmp(cmd, "switch") && std::sscanf(line, "%*s %u %31s %u", &a, arg, &c) >= 2) {
+            static const struct { const char* name; u64 bit; } kButtons[] = {
+                {"A", HidNpadButton_A},         {"B", HidNpadButton_B},         {"X", HidNpadButton_X},
+                {"Y", HidNpadButton_Y},         {"L", HidNpadButton_L},         {"R", HidNpadButton_R},
+                {"ZL", HidNpadButton_ZL},       {"ZR", HidNpadButton_ZR},       {"PLUS", HidNpadButton_Plus},
+                {"MINUS", HidNpadButton_Minus}, {"UP", HidNpadButton_Up},       {"DOWN", HidNpadButton_Down},
+                {"LEFT", HidNpadButton_Left},   {"RIGHT", HidNpadButton_Right}};
+            u64 bit = 0;
+            for (const auto& b : kButtons)
+                if (!std::strcmp(arg, b.name)) bit = b.bit;
+            if (bit) raw_.push_back({a, c ? c : 6, bit});
+            else Log("autotest line %u: unknown Switch button %s", n, arg);
         } else if (!std::strcmp(cmd, "stick") && std::sscanf(line, "%*s %u %f %f %u", &a, &x, &y, &c) >= 3) {
             Press p{a, c ? c : 30, {}};
             p.state.thumbLX = s16(std::clamp(x, -1.0f, 1.0f) * 32767);
@@ -81,6 +95,13 @@ input::GamepadState Autotest::Input(u32 frame) const {
         if (p.state.thumbLX || p.state.thumbLY) s.thumbLX = p.state.thumbLX, s.thumbLY = p.state.thumbLY;
     }
     return s;
+}
+
+u64 Autotest::RawInput(u32 frame) const {
+    u64 bits = 0;
+    for (const RawPress& p : raw_)
+        if (frame >= p.frame && frame < p.frame + p.frames) bits |= p.buttons;
+    return bits;
 }
 
 std::string Autotest::Screenshot(u32 frame) const {

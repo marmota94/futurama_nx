@@ -3,8 +3,13 @@
 #pragma once
 
 #include <cstdarg>
+#include <string>
+#include <vector>
 
 namespace fut::nx {
+
+// The last lines logged (at most 16, oldest first): the trainer's log page.
+std::vector<std::string> LogTail();
 
 void LogOpen();                                   // (after the SD card is mounted; before any Log)
 void LogClose();
