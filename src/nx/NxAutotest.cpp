@@ -61,8 +61,15 @@ void Autotest::LoadText(const std::string& script) {
             Log("autotest line %u not understood: %s", n, line);
         }
     }
-    Log("autotest: %zu presses, %zu shots, every %u, quit %s %u", presses_.size(), shots_.size(), shotEvery_,
-        quit_ ? "at" : "never", quitFrame_);
+    // a script always ends: without a quit line (or with one lost), 20000 frames (about 15 min at 20 fps) - a
+    // scripted run is unattended, and a run that never quits keeps the Switch from everyone else
+    constexpr u32 kMaxFrames = 20000;
+    if (!quit_ || quitFrame_ > kMaxFrames) {
+        Log("autotest: quit %s, capped at frame %u", quit_ ? "too late" : "missing", kMaxFrames);
+        quit_ = true, quitFrame_ = kMaxFrames;
+    }
+    Log("autotest: %zu presses, %zu shots, every %u, quit at %u", presses_.size(), shots_.size(), shotEvery_,
+        quitFrame_);
 }
 
 input::GamepadState Autotest::Input(u32 frame) const {

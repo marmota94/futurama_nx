@@ -130,8 +130,11 @@ int main(int argc, char** argv) {
             std::replace(script.begin(), script.end(), ',', '\n');
             std::replace(script.begin(), script.end(), ':', ' ');
         }
+    // (the file is one-shot: tools/deploy.sh uploads it over FTP before each scripted run - sphaira cuts launch
+    // arguments at about 250 characters - and the run deletes it, so the next ordinary start is not scripted)
+    const std::string scriptFile = std::string(nx::kHomeDir) + "/autotest.txt";
     if (!script.empty()) autotest.LoadText(script);
-    else autotest.Load(std::string(nx::kHomeDir) + "/autotest.txt");
+    else if (autotest.Load(scriptFile)) std::remove(scriptFile.c_str());
     if (autotest.Active()) mkdir((std::string(nx::kHomeDir) + "/shots").c_str(), 0777);
 
     // ---- the device (the canvas 640 x 480: 4:3, the original's; the widescreen option is M6) ----

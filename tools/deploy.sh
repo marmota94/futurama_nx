@@ -10,7 +10,9 @@
 # protocol: while the previous build waits, it takes the new one and starts it, so no one has to open the netloader.
 #   --ftp       upload over FTP instead (port 5000, e.g. ftpd / sys-ftpd), no launch, no stdout
 #   --wait N    stop listening to the app's stdout after N seconds (default: until the app quits)
-#   --autotest S  a test script for the run (src/nx/NxAutotest.h), e.g. shot_every:120,press:600:START,quit:1800
+#   --autotest S  a test script for the run (src/nx/NxAutotest.h), e.g. shot_every:120,press:600:START,quit:1800:
+#               uploaded over FTP as autotest.txt (sphaira cuts launch arguments at about 250 characters); the run
+#               deletes it
 #   --last      no dev loop in this run: it ends in the menu (the Switch handed back)
 #   --diag      the renderer's bring-up checks (DkDevice::SetDiagnostics)
 set -euo pipefail
@@ -28,7 +30,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --ftp) FTP=1 ;;
         --wait) WAIT="$2"; shift ;;
-        --autotest) AUTOTEST="autotest=$2"; shift ;;
+        --autotest) AUTOTEST="$2"; shift ;;
         --last) LAST="nodevloop" ;;
         --diag) DIAG="diag" ;;
         *) IP="$1" ;;
@@ -37,12 +39,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 ARGS=()
-extra="$(echo "$AUTOTEST $LAST $DIAG" | xargs)"
+extra="$(echo "$LAST $DIAG" | xargs)"
 [[ -n "$extra" ]] && ARGS=(--args "$extra")
 
 [[ -f "$NRO" ]] || { echo "$NRO missing: run tools/build.sh first" >&2; exit 1; }
 mkdir -p "$ROOT/build/deployed"
 cp "$ELF" "$ROOT/build/deployed/$(date +%Y%m%d-%H%M%S).elf"
+
+if [[ -n "$AUTOTEST" ]]; then
+    printf '%s\n' "$AUTOTEST" | tr ',:' '\n ' > "$ROOT/build/autotest.txt"
+    curl -s --show-error --max-time 30 -T "$ROOT/build/autotest.txt" "ftp://$IP:5000/switch/futurama_nx/autotest.txt" ||
+        { echo "autotest.txt upload failed (is FTP up?)" >&2; exit 1; }
+fi
 
 if [[ $FTP -eq 1 ]]; then
     curl --ftp-create-dirs -T "$NRO" "ftp://$IP:5000/switch/futurama_nx/"
