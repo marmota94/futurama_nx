@@ -144,7 +144,9 @@ transfer while someone has pressed Y; `nxlink` then blocks waiting for its reply
 `src/nx/NxDevLoop.cpp` listens on 28280 with the netloader protocol, writes the `.nro`, sets it as the next load
 (`envSetNextLoad`, with the nxlink host argument) and quits into it. On only while
 `sdmc:/switch/futurama_nx/devloop.txt` exists (it holds the wait in seconds before the app quits to the menu); the
-port accepts code from the whole network. Needs one launch by hand per session. Not yet run on the Switch.
+port accepts code from the whole network. Needs one launch by hand per session (sphaira netloader, Y). Verified
+2026-11-30: a send to the waiting app restarted it into the new build with stdout back on the host, nobody at the
+Switch.
 
 Work:
 
