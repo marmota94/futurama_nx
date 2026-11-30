@@ -195,7 +195,7 @@ void DebugCallback(void*, const char* context, DkResult result, const char* mess
 constexpr u32 kMaxImages = 16384;                     // image descriptor slots (textures and targets, never freed)
 constexpr u32 kMaxSamplers = 1024;
 constexpr u32 kRingSize = 32u << 20;                  // per frame in flight: vertices, indices, texture uploads
-constexpr u32 kCmdChunk = 1u << 20;                   // command memory, added as needed
+constexpr u32 kCmdChunk = 4u << 20;                   // command memory, added as needed
 constexpr u32 kImageChunk = 64u << 20;
 constexpr u32 kFrames = 2;
 
@@ -287,6 +287,11 @@ struct DkDevice::Impl {
     void Submit();                                    // (what was recorded, then the recording continues)
     void FlushAndWait();                              // (submits, waits for the GPU, restarts this frame's ring)
     static void AddCmdMemory(void* user, DkCmdBuf, size_t minReqSize);
+    // The command buffer emptied and given its frame's first chunk again. (After dkCmdBufClear the buffer may keep
+    // its last chunk; counting from zero then attached that chunk a second time when the frame needed another, and
+    // later commands overwrote earlier ones of the same frame - a queue fault in levels, whose frames need several
+    // chunks. Attaching chunk 0 here keeps the order 0, 1, 2 ... within a frame.)
+    void RestartCommands();
     void Barrier(bool images);
     void BindTarget(const Target* color, const Target* depth);
     bool MakeTarget(const Resource* key, bool depth, Target& t);
@@ -547,6 +552,12 @@ void DkDevice::Impl::AddCmdMemory(void* user, DkCmdBuf cmdbuf, size_t minReqSize
     dkCmdBufAddMemory(cmdbuf, m, 0, dkMemBlockGetSize(m));
 }
 
+void DkDevice::Impl::RestartCommands() {
+    dkCmdBufClear(cmd);
+    frames[slot].cmdChunksUsed = 0;
+    AddCmdMemory(this, cmd, kCmdChunk);
+}
+
 void DkDevice::Impl::Begin() {
     if (recording) return;
     Frame& f = frames[slot];
@@ -554,8 +565,7 @@ void DkDevice::Impl::Begin() {
     cmd = f.cmd;
     f.submitted = false;
     f.ringUsed = 0;
-    f.cmdChunksUsed = 0;
-    dkCmdBufClear(cmd);
+    RestartCommands();
     recording = true;
     dkCmdBufBindImageDescriptorSet(cmd, imageDescAddr, kMaxImages);
     dkCmdBufBindSamplerDescriptorSet(cmd, samplerDescAddr, kMaxSamplers);
@@ -577,8 +587,7 @@ void DkDevice::Impl::FlushAndWait() {
     dkQueueWaitIdle(queue);
     Frame& f = frames[slot];
     f.ringUsed = 0;
-    dkCmdBufClear(cmd);
-    f.cmdChunksUsed = 0;
+    RestartCommands();
     dkCmdBufBindImageDescriptorSet(cmd, imageDescAddr, kMaxImages);
     dkCmdBufBindSamplerDescriptorSet(cmd, samplerDescAddr, kMaxSamplers);
     descriptorsDirty = true;
