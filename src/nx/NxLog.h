@@ -1,0 +1,14 @@
+// The port's log: every line goes to stdout (nxlink, when the .nro was sent with nxlink -s) and to
+// sdmc:/switch/futurama_nx/log.txt (rewritten each run, flushed per line so a crash keeps what came before it).
+#pragma once
+
+#include <cstdarg>
+
+namespace fut::nx {
+
+void LogOpen();                                   // (after the SD card is mounted; before any Log)
+void LogClose();
+void Log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void LogV(const char* fmt, std::va_list args);
+
+}  // namespace fut::nx

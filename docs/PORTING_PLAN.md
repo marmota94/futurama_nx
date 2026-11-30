@@ -124,6 +124,24 @@ was SSE intrinsics in `src/audio/xdsound/XdsMath.cpp`, fixed by `patches/0001-xd
 `Fistp` / `Cvtt` that return the x86 "indefinite" `0x80000000` for NaN and out-of-range input, because ARM
 `fcvtzs` saturates instead).
 
+State (2026-11-30): **done when met.** `tools/build.sh -j12` builds `build/nx/futurama_nx.nro` (86 s fresh), and
+`tools/deploy.sh` sends it with `nxlink` and shows its stdout on the host. The whole of `fut_core` is linked
+(`--whole-archive`), so no symbol is missing from newlib / libnx. `gnu++20` replaces `c++20`, because newlib declares
+`fseeko` only with GNU extensions. The disc is on the SD card (`tools/upload_game.sh`). The M0 `.nro`
+(`app/nx/NxMain.cpp`) checks the platform and closes itself after 5 s. Its output on the Switch:
+
+```
+applet type: application (title takeover)
+memory: 3189 MB for the process, 15 MB of the heap in use
+disc: sdmc:/switch/futurama_nx/game (search 0.09 s)
+region: PAL, 6 archives mounted
+default.xbe: 2973696 bytes, loaded as the game image
+read 60 MB of FutPAL04.img (62 MB) in 0.79 s: 75.9 MB/s
+```
+
+Open: only the first `nxlink` send after the netloader is opened by hand works. After the app closes, port 28280
+answers again but `nxlink` hangs before sending. Unattended testing needs a fix for this (see M1).
+
 Work:
 
 1. Top-level `CMakeLists.txt`: lists `base/src` files (the `fut_core` list taken from upstream), plus `src/nx/*`

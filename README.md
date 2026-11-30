@@ -4,7 +4,8 @@ A Nintendo Switch (homebrew, `.nro`) port of **Futurama (Xbox, 2003)**, built on
 [hiburn8/futurama-the-game-the-recomp](https://github.com/hiburn8/futurama-the-game-the-recomp), a full C++
 decompilation of the original Xbox game (CC0).
 
-Status: **M0**. The game core compiles for the Switch (with `patches/0001-xdsmath-no-sse.patch`); no `.nro` yet. See [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
+Status: **M0 done**. `futurama_nx.nro` builds, is sent with `nxlink` and runs on the Switch: it finds the disc, loads
+`default.xbe` and checks memory and SD speed, then closes itself. No game loop yet (M1). See [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
 
 ## Milestones (in order)
 
@@ -34,6 +35,9 @@ futurama_nx/
 ├── README.md                  this file
 ├── docs/
 │   └── PORTING_PLAN.md        architecture analysis and the plan per goal
+├── CMakeLists.txt             the Switch build (lists base/src files, src/nx, app/nx)
+├── app/nx/, src/nx/          the Switch code
+├── tools/                     build.sh, deploy.sh, upload_game.sh (run in Docker)
 ├── base/                      upstream recomp, git submodule pinned to cb8a0aef
 │                              (clone with: git clone --recursive, or git submodule update --init)
 └── sdcard/                    mirror of what goes on the SD card
@@ -55,12 +59,24 @@ Working directory: `sdmc:/switch/futurama_nx/`.
 3. Launch through **title takeover** (hold R while starting a game), not the album applet:
    applet mode has ~440 MB of memory, which is likely not enough.
 
-## Building (planned)
+## Building
+
+From the repository root (Windows cmd), with Docker:
 
 ```
-docker run --rm -v "%cd%":/src -w /src devkitpro/devkita64 \
-    bash -c "cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake && cmake --build build -j"
+docker run --rm --cpus=12 -v "%cd%":/src -w /src devkitpro/devkita64:20260219 tools/build.sh -j12
 ```
+
+Output: `build/nx/futurama_nx.nro` (and the `.elf` for crash reports). `base/` is not edited: `tools/build.sh`
+copies it to `build/base` and applies `patches/*.patch`.
+
+## Testing on the Switch
+
+1. Once: start an FTP server on the Switch (port 5000), then upload the disc from `gamefolder/`:
+   `docker run --rm -v "%cd%":/src -w /src devkitpro/devkita64:20260219 tools/upload_game.sh`
+2. Each build: open hbmenu, press Y (netloader), then
+   `docker run --rm -it -p 28771:28771 -v "%cd%":/src -w /src devkitpro/devkita64:20260219 tools/deploy.sh`.
+   The `.nro` is sent and started; its output shows in the terminal and goes to `sdmc:/switch/futurama_nx/log.txt`.
 
 ## Legal
 
