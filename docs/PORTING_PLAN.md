@@ -200,6 +200,14 @@ Done when: legal splash, NI splash, intro movies, language menu and main menu, a
 
 ### M2: load game
 
+State (2026-11-30): **accepted as done** (decision: the level loading and playing is enough; finishing a level to
+reach the end-of-level save is too involved to script). Seen on the Switch with nobody at it: a new game loads level
+1-1 from the SD card, its intro movie plays, and Fry moves and attacks under scripted input with the HUD drawn (up to
+822 draws per frame). HOME / sleep: the time out of focus is taken out of the game clock (not yet tried by hand).
+Found on hardware: a frame's command buffer could be given the same memory chunk twice, so levels (several chunks
+per frame) faulted the GPU queue, and a new memory block was made every frame (menus at 11 fps; 30-60 fps since the
+fix). Not checked: the save at the end-of-level menu, loading it, and rendered textures against the PC build.
+
 1. Front end to Ingame: levels stream from the `.img` archives on the SD card. Measure load times against the
    DVD; add a read-ahead buffer if a load takes more than a few seconds.
 2. Saves: upstream `SaveStorage` writes under the pref folder; point it at `sdmc:/switch/futurama_nx/saves/`.
