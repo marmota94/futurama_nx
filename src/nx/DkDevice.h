@@ -29,7 +29,11 @@ public:
     bool Init(u32 width, u32 height, std::string& error);
     enum class Filter { Linear, Nearest };
     void SetFilter(Filter filter);
-    // As D3D11Device::SetRenderScale: factor <= 0 = auto (the canvas fills the swap chain's rectangle of its shape).
+    // As D3D11Device::SetRenderScale: factor <= 0 = auto (the canvas fills the swap chain's rectangle of its shape, at
+    // most 2x: 1280 x 960 docked).
+    // The swap chain at another size (docked 1920 x 1080, handheld 1280 x 720: appletGetOperationMode), between
+    // frames; the targets follow an auto render scale.
+    bool SetWindowSize(u32 width, u32 height);
     void SetRenderScale(double factor);
     double RenderScale() const;
     u32 draws() const { return draws_; }
@@ -44,8 +48,8 @@ public:
     void WaitIdle();
 
     // ---- the port's own drawing (the trainer, the perf overlay: NxTrainer.h) ----
-    // Quads in the swap chain's pixels (top-left origin), drawn over the presented image at the next Swap or
-    // Present, then forgotten. Colours are 0xRRGGBBAA. Text: libnx's console font, 8 x 8 glyphs times `scale`.
+    // Quads in a 1280 x 720 space (top-left origin) stretched over the swap chain, drawn over the presented image at
+    // the next Swap or Present, then forgotten. Colours are 0xRRGGBBAA. Text: libnx's console font, 8 x 8 glyphs times `scale`.
     void OverlayRect(f32 x, f32 y, f32 w, f32 h, u32 rgba);
     void OverlayText(f32 x, f32 y, f32 scale, u32 rgba, std::string_view text);
     void OverlayClear();                              // (what was added since the last Swap / Present)
@@ -58,6 +62,16 @@ public:
     bool Wireframe() const { return wireframe_; }
     // The GPU time of the last finished frame (its first command to its presentation), ms; image memory in use.
     double GpuMilliseconds() const;
+    // The CPU's time spent waiting (for a frame slot's fence, for a swap chain image: the GPU and the display's
+    // vsync), cumulative system ticks: the frame time less these is the CPU's own work.
+    u64 WaitTicks() const;
+    // The last frame the GPU finished (two frames back): its GPU time and what it drew.
+    struct FrameStats {
+        double gpuMs = 0;
+        u32 draws = 0, blended = 0, vertices = 0, targetBinds = 0, uploadBytes = 0;
+        u32 simple = 0;                               // (draws with shaders/simple.frag)
+    };
+    FrameStats LastFrameStats() const;
     u64 ImageBytes() const;
 
     void Clear(u32 count, const render::xd3d::D3DRECT* rects, u32 flags, u32 color, f32 z, u32 stencil) override;

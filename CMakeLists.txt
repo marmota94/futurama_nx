@@ -16,7 +16,10 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# as upstream: no fused multiply-adds, so the floats stay as on the Xbox; 64-bit file offsets for the ISO
+# as upstream: no fused multiply-adds, so the floats stay as on the Xbox; 64-bit file offsets for the ISO.
+# -O3 (M5: the CPU is the limit in the levels); no -ffast-math, so the float results stay those of -O2.
+string(REPLACE "-O2" "-O3" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
+string(REPLACE "-O2" "-O3" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
 add_compile_options(-Wall -Wextra -ffp-contract=off)
 add_compile_definitions(_FILE_OFFSET_BITS=64)
 
@@ -158,6 +161,7 @@ add_library(fut_nx STATIC
     src/nx/NxDevLoop.cpp
     src/nx/NxGamepads.cpp
     src/nx/NxAutotest.cpp
+    src/nx/NxProfiler.cpp
     src/nx/NxTrainer.cpp
     src/nx/NxAudio.cpp
     src/nx/DkDevice.cpp
@@ -169,7 +173,7 @@ target_link_libraries(fut_nx PUBLIC fut_core ZLIB::ZLIB deko3d)
 
 # The shaders (shaders/*.vert / *.frag, GLSL for uam) as romfs:/shaders/<name>.dksh.
 dkp_add_asset_target(futurama_nx_romfs "${CMAKE_CURRENT_BINARY_DIR}/romfs")
-foreach(shader fixedfunction.vert fixedfunction.frag quad.vert clear.frag blit.frag overlay.vert overlay.frag)
+foreach(shader fixedfunction.vert fixedfunction.frag simple.frag quad.vert clear.frag blit.frag overlay.vert overlay.frag)
     string(REGEX MATCH "[a-z]+$" stage "${shader}")
     string(REPLACE "." "_" name "${shader}")
     set(inlined "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}")

@@ -26,6 +26,7 @@
 #include "nx/NxGamepads.h"
 #include "nx/NxLauncher.h"
 #include "nx/NxLog.h"
+#include "nx/NxProfiler.h"
 #include "nx/NxTrainer.h"
 #include "platform/sdl/MovieService.h"
 #include "platform/sdl/SdlSoundBackend.h"
@@ -106,6 +107,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "nodevloop") devLoop = false;
     if (devLoop) nx::DevLoopStart();
     auto finish = [&](int rc) {
+        nx::ProfilerShutdown();
         nx::DevLoopStop();
         romfsExit();
         nx::DevLoopInstall();                         // (the running .nro is closed only now)
@@ -153,7 +155,9 @@ int main(int argc, char** argv) {
     ni::ScreenCanvas::width = 640;
     device.SetCanvasSize(640, ni::ScreenCanvas::kHeight);
     device.SetRenderScale(0);                         // auto: the swap chain's 4:3 rectangle (960 x 720 handheld)
-    if (!device.Init(1280, 720, error)) return finish(Fail(error));
+    // (docked: 1920 x 1080, the canvas at 2x; the mode is followed every frame)
+    bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+    if (!device.Init(docked ? 1920 : 1280, docked ? 1080 : 720, error)) return finish(Fail(error));
     nx::Log("render scale %.3f", device.RenderScale());
     render::nixbox::NiXBoxRenderer renderer(device);  // the factory 0x0014C200 (App+0x104)
     nx::NxGamepads gamepads;
@@ -208,6 +212,13 @@ int main(int argc, char** argv) {
     u64 gameClock = 0, last = armGetSystemTick();
     u64 second = last, frameTicks = 0;
     u32 framesThisSecond = 0, drawsAtSecond = 0, drawsAtFrame = 0;
+    // (the 5 s log line's CPU / GPU numbers: the CPU's own work is the frame less its waits for the GPU and vsync;
+    // a frame whose interval is over 20 ms missed a vsync)
+    u64 busyTicks = 0, busyMax = 0, intervalMax = 0;
+    double gpuSum = 0, gpuMax = 0;
+    u32 slowFrames = 0;
+    s32 profileEnd = -1;                              // (autotest profile: the frame its report is due)
+    std::string profileLabel = "start";
     s32 f = 0;
     for (;; ++f) {
         const u64 before = armGetSystemTick();
@@ -219,6 +230,11 @@ int main(int argc, char** argv) {
             delta = delta > away ? delta - away : 0;
             nx::Log("resumed after %.1f s out of focus", Seconds(away));
         }
+        if (const bool now = appletGetOperationMode() == AppletOperationMode_Console; now != docked) {
+            docked = now;
+            nx::Log("operation mode: %s", docked ? "docked" : "handheld");
+            device.SetWindowSize(docked ? 1920 : 1280, docked ? 1080 : 720);
+        }
         if (nx::DevLoopPending()) {
             nx::Log("quitting at frame %d: starting the new build", f);
             break;
@@ -227,12 +243,20 @@ int main(int argc, char** argv) {
             nx::Log("autotest: quit at frame %d", f);
             break;
         }
+        if (f == profileEnd) nx::ProfilerStop(), nx::ProfilerReport(profileLabel.c_str(), 96), profileEnd = -1;
         if (autotest.Active()) gamepads.Inject(autotest.Input(u32(f))), gamepads.InjectRaw(autotest.RawInput(u32(f)));
         gamepads.Poll();
         const nx::GameControl control = trainer.Update(gamepads);
         if (const std::string shot = autotest.Screenshot(u32(f)); !shot.empty()) device.RequestScreenshot(shot);
+        for (const nx::Autotest::Action& a : autotest.Actions(u32(f))) {
+            if (a.command == "warp") trainer.Warp(int(a.value)), profileLabel = "code" + std::to_string(int(a.value));
+            else if (a.command == "profile") nx::ProfilerInit(), nx::ProfilerStart(), profileEnd = f + s32(a.value);
+            else if (a.command == "cheat") trainer.Cheat(int(a.value));
+            else if (a.command == "skipmovie") trainer.SkipMovie();
+            else if (a.command == "scale") device.SetRenderScale(a.value), nx::Log("render scale %.3f", device.RenderScale());
+        }
         trainer.Draw();                               // (the overlay: drawn by this frame's Swap or Present)
-        const u64 t0 = armGetSystemTick();
+        const u64 t0 = armGetSystemTick(), wait0 = device.WaitTicks();
         if (control.paused && !control.step) {        // the game paused: the last picture again, with the overlay
             device.Present();
             trainer.Timings(Seconds(delta), 0, 0);
@@ -250,19 +274,37 @@ int main(int argc, char** argv) {
             soundBackend.RenderFrames(25 * app.lastSteps, soundDrop);   // 800 samples per 1/60 s step
         }
         const u64 t1 = armGetSystemTick();
-        trainer.Timings(Seconds(delta), Seconds(t1 - t0), device.draws() - drawsAtFrame);
+        const u32 frameDraws = device.draws() - drawsAtFrame;
+        trainer.Timings(Seconds(delta), Seconds(t1 - t0), frameDraws);
         drawsAtFrame = device.draws();
         frameTicks += t1 - t0;
         ++framesThisSecond;
+        const u64 busy = (t1 - t0) - std::min(t1 - t0, device.WaitTicks() - wait0);
+        busyTicks += busy, busyMax = std::max(busyMax, busy), intervalMax = std::max(intervalMax, delta);
+        gpuSum += device.GpuMilliseconds(), gpuMax = std::max(gpuMax, device.GpuMilliseconds());
+        if (Seconds(delta) > 0.020) ++slowFrames;
+        nx::ProfilerFrame(Seconds(busy) > 0.014);
+        if (const nx::DkDevice::FrameStats g = device.LastFrameStats(); g.gpuMs > 15.0 && g.gpuMs < 100.0)
+            nx::Log("slow gpu frame (%d - 2): %.2f ms, %u draws (%u blended, %u simple), %u vertices, %u target binds, "
+                    "%u KB uploaded", f, g.gpuMs, g.draws, g.blended, g.simple, g.vertices, g.targetBinds,
+                    g.uploadBytes >> 10);
+        if (Seconds(busy) > 0.016)
+            nx::Log("slow frame %d: cpu %.2f ms, %u game steps, %u draws", f, Seconds(busy) * 1000.0, app.lastSteps,
+                    frameDraws);
         if (Seconds(t1 - second) >= 5.0) {
             const double s = Seconds(t1 - second);
+            const u32 n = std::max(framesThisSecond, 1u);
             const nx::AudioStats a = nx::GetAudioStats();
-            nx::Log("frame %d: %.1f fps, %.2f ms per frame (game + render), %.0f draws per frame; audio mix %.2f ms "
+            const char* level = app.LevelName();
+            nx::Log("frame %d [%s]: %.1f fps, %.2f ms per frame (game + render), %.0f draws per frame; cpu %.2f ms "
+                    "(max %.2f), gpu %.2f ms (max %.2f), longest frame %.1f ms, %u over 20 ms; audio mix %.2f ms "
                     "(max %.2f, load %.0f%%), %u underruns",
-                    f, framesThisSecond / s, Seconds(frameTicks) * 1000.0 / std::max(framesThisSecond, 1u),
-                    double(device.draws() - drawsAtSecond) / std::max(framesThisSecond, 1u), a.mixMs, a.mixMaxMs,
-                    a.load * 100.0, a.underruns);
+                    f, level[0] ? level : "-", framesThisSecond / s, Seconds(frameTicks) * 1000.0 / n,
+                    double(device.draws() - drawsAtSecond) / n, Seconds(busyTicks) * 1000.0 / n,
+                    Seconds(busyMax) * 1000.0, gpuSum / n, gpuMax, Seconds(intervalMax) * 1000.0, slowFrames, a.mixMs,
+                    a.mixMaxMs, a.load * 100.0, a.underruns);
             second = t1, frameTicks = 0, framesThisSecond = 0, drawsAtSecond = device.draws();
+            busyTicks = busyMax = intervalMax = 0, gpuSum = gpuMax = 0, slowFrames = 0;
         }
     }
     device.WaitIdle();

@@ -13,6 +13,8 @@
 #   --autotest S  a test script for the run (src/nx/NxAutotest.h), e.g. shot_every:120,press:600:START,quit:1800:
 #               uploaded over FTP as autotest.txt (sphaira cuts launch arguments at about 250 characters); the run
 #               deletes it
+#   --autotest-arg S  the same script as a launch argument (autotest=S) instead: no FTP needed (FTP is down while
+#               the app waits in its dev loop), but sphaira cuts launch arguments at about 250 characters
 #   --last      no dev loop in this run: it ends in the menu (the Switch handed back)
 #   --diag      the renderer's bring-up checks (DkDevice::SetDiagnostics)
 set -euo pipefail
@@ -24,6 +26,7 @@ IP="192.168.1.107"
 FTP=0
 WAIT=0
 AUTOTEST=""
+AUTOTEST_ARG=""
 LAST=""
 DIAG=""
 while [[ $# -gt 0 ]]; do
@@ -31,6 +34,7 @@ while [[ $# -gt 0 ]]; do
         --ftp) FTP=1 ;;
         --wait) WAIT="$2"; shift ;;
         --autotest) AUTOTEST="$2"; shift ;;
+        --autotest-arg) AUTOTEST_ARG="autotest=$2"; shift ;;
         --last) LAST="nodevloop" ;;
         --diag) DIAG="diag" ;;
         *) IP="$1" ;;
@@ -39,7 +43,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 ARGS=()
-extra="$(echo "$LAST $DIAG" | xargs)"
+extra="$(echo "$LAST $DIAG $AUTOTEST_ARG" | xargs)"
 [[ -n "$extra" ]] && ARGS=(--args "$extra")
 
 [[ -f "$NRO" ]] || { echo "$NRO missing: run tools/build.sh first" >&2; exit 1; }

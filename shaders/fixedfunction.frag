@@ -19,9 +19,17 @@ layout(binding = 3) uniform sampler2D tex3;
 
 layout(location = 0) out vec4 outColor;
 
+// (`a` is uniform per draw: branches, not a select chain - a select chain evaluates every source for every
+// argument, the GPU's largest cost in the levels)
 vec4 Arg(int a, vec4 diffuse, vec4 current, vec4 tex, vec4 spec, vec4 temp) {
     int s = a & 15;
-    vec4 v = s == 0 ? diffuse : s == 1 ? current : s == 2 ? tex : s == 3 ? tfactor : s == 4 ? spec : temp;
+    vec4 v;
+    if (s == 0) v = diffuse;
+    else if (s == 1) v = current;
+    else if (s == 2) v = tex;
+    else if (s == 3) v = tfactor;
+    else if (s == 4) v = spec;
+    else v = temp;
     if ((a & 0x20) != 0) v = v.aaaa;
     if ((a & 0x10) != 0) v = 1 - v;
     return v;

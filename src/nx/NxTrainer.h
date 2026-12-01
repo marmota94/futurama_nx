@@ -42,6 +42,10 @@ public:
     bool Open() const { return open_; }
     // The main loop's timings for the perf overlay (one frame: all of it and App::Frame's part, seconds).
     void Timings(double frame, double game, u32 draws) { frameTime_ = frame, gameTime_ = game, draws_ = draws; }
+    // The menu's entries without the menu (scripted runs: NxAutotest.h): level code 0-21, cheat 0-6, skip movie.
+    void Warp(int code);
+    void Cheat(int cheat);
+    void SkipMovie();
 
 private:
     struct Item {

@@ -53,14 +53,43 @@ struct OverlayVertex {                                // shaders/overlay.vert (p
     u32 rgba;                                         // (R in the lowest byte: the attribute reads 4 x unorm8)
 };
 
-struct CVertex {                                      // the canonical vertex the attributes read (124 bytes)
-    f32 pos[4], nrm[3], d0[4], d1[4], uv[4][4];
-};
-
 void Color(u32 argb, f32 out[4]) {
     out[0] = f32((argb >> 16) & 0xFF) / 255.0f, out[1] = f32((argb >> 8) & 0xFF) / 255.0f;
     out[2] = f32(argb & 0xFF) / 255.0f, out[3] = f32(argb >> 24) / 255.0f;
 }
+// shaders/simple.frag's case: stage 0 only (stage 1 DISABLE), into CURRENT, its colour and its alpha each DIFFUSE,
+// TEXTURE or their MODULATE (args unmodified; at stage 0 CURRENT is the diffuse). Returns the colour's source times
+// 4 plus the alpha's (0 diffuse, 1 texture, 2 both), or -1: the general program. Colour source 3: stage 0 SELECTARG1
+// TEXTURE (colour and alpha), stage 1 ADD of TEXTURE and CURRENT with SELECTARG2 CURRENT's alpha, stage 2 DISABLE.
+int SimpleSetup(const DrawCB& cb) {
+    if (cb.stageMisc[0][0] != 1) return -1;
+    const s32 *c1 = cb.colorOp[1], *a1 = cb.alphaOp[1];
+    if (cb.colorOp[0][0] == 2 && cb.colorOp[0][1] == 2 && cb.alphaOp[0][0] == 2 && (cb.alphaOp[0][1] & ~0x20) == 2 &&
+        cb.stageMisc[0][1] == 1 && c1[0] == 7 && ((c1[1] == 2 && c1[2] == 1) || (c1[1] == 1 && c1[2] == 2)) &&
+        a1[0] == 3 && (a1[2] & ~0x20) == 1 && cb.stageMisc[1][0] == 1 && cb.stageMisc[1][1] == 1 &&
+        cb.colorOp[2][0] == 1)
+        return 3 * 4 + 1;
+    if (cb.colorOp[1][0] != 1) return -1;
+    auto source = [](s32 arg) { return (arg & 0x10) ? -1 : (arg & 0xF) <= 1 ? 0 : (arg & 0xF) == 2 ? 1 : -1; };
+    auto pick = [&](const s32* op, bool alpha) {
+        switch (op[0]) {
+        case 1: return alpha ? 0 : -1;                // (DISABLE: the alpha stays CURRENT's)
+        case 2: return (op[1] & 0x20) && !alpha ? -1 : source(op[1]);
+        case 3: return (op[2] & 0x20) && !alpha ? -1 : source(op[2]);
+        case 4: {
+            if (!alpha && ((op[1] | op[2]) & 0x20)) return -1;
+            const int x = source(op[1]), y = source(op[2]);
+            return x >= 0 && y >= 0 && x != y ? 2 : -1;
+        }
+        default: return -1;
+        }
+    };
+    const int c = pick(cb.colorOp[0], false), a = pick(cb.alphaOp[0], true);
+    if (c < 0 || a < 0) return -1;
+    if ((c > 0 || a > 0) && cb.stageMisc[0][1] != 1) return -1;   // (the texture's without one bound: the general)
+    return c * 4 + a;
+}
+
 f32 AsFloat(u32 v) {
     f32 f;
     std::memcpy(&f, &v, 4);
@@ -208,6 +237,8 @@ constexpr u32 kMaxSamplers = 1024;
 constexpr u32 kRingSize = 32u << 20;                  // per frame in flight: vertices, indices, texture uploads
 constexpr u32 kCmdChunk = 4u << 20;                   // command memory, added as needed
 constexpr u32 kImageChunk = 64u << 20;
+constexpr u32 kOverlayWidth = 1280, kOverlayHeight = 720;   // (the overlay's coordinates, at any swap chain size)
+constexpr double kMaxAutoScale = 2.0;
 constexpr u32 kFrames = 2;
 
 // Sampler slots the device itself uses.
@@ -224,11 +255,16 @@ struct DkDevice::Impl {
     DkSwapchain swapchain = nullptr;
     DkImage swapImages[2];
     u32 windowWidth = 1280, windowHeight = 720;
+    // (the swap chain images of each size, made when first used and kept: 0 handheld 1280 x 720, 1 docked)
+    DkImage swapSets[2][2];
+    bool swapSetMade[2] = {};
+    bool MakeSwapchain(u32 width, u32 height);
     Filter filter = Filter::Linear;
 
     // ---- memory ----
     DkMemBlock codeMem = nullptr, uniformMem = nullptr, descMem = nullptr;
     DkShader vs, fs, quadVs, clearFs, blitFs;
+    DkShader simpleFs;                                // (fs for the commonest stage setups: shaders/simple.frag)
     DkGpuAddr drawUbo = 0, quadUbo = 0;
     u32 drawUboSize = 0, quadUboSize = 0;
     DkGpuAddr imageDescAddr = 0, samplerDescAddr = 0;
@@ -251,6 +287,7 @@ struct DkDevice::Impl {
         u32 cmdChunksUsed = 0;
         DkFence fence{};
         bool submitted = false;
+        FrameStats stats;                             // (what it recorded: reported with its GPU time)
     };
     Frame frames[kFrames];
     u32 slot = 0;
@@ -281,7 +318,6 @@ struct DkDevice::Impl {
     };
     std::unordered_map<const Resource*, Tex> textures;
     std::map<std::vector<u32>, u32> samplers;
-    std::vector<CVertex> verts;
     std::vector<u32> idx;
     std::string screenshot;
     // the overlay: its shaders, its uniform (the screen size), the font atlas, this frame's quads
@@ -295,6 +331,8 @@ struct DkDevice::Impl {
     DkMemBlock timeMem = nullptr;
     double gpuMs = 0;
     u64 imageBytes = 0;
+    u64 waitTicks = 0;                                // (the CPU's waits for the GPU and the display, cumulative)
+    FrameStats stats, lastStats;                      // (the frame being recorded; the last one the GPU finished)
     void ReadFrameTime(u32 slotIndex);
 
     bool Init(u32 width, u32 height, std::string& error);
@@ -425,6 +463,7 @@ bool DkDevice::Impl::Init(u32 width, u32 height, std::string& error) {
     u32 code = 0;
     if (!LoadShader(vs, "romfs:/shaders/fixedfunction.vert.dksh", code, error) ||
         !LoadShader(fs, "romfs:/shaders/fixedfunction.frag.dksh", code, error) ||
+        !LoadShader(simpleFs, "romfs:/shaders/simple.frag.dksh", code, error) ||
         !LoadShader(quadVs, "romfs:/shaders/quad.vert.dksh", code, error) ||
         !LoadShader(clearFs, "romfs:/shaders/clear.frag.dksh", code, error) ||
         !LoadShader(blitFs, "romfs:/shaders/blit.frag.dksh", code, error) ||
@@ -474,20 +513,10 @@ bool DkDevice::Impl::Init(u32 width, u32 height, std::string& error) {
     cm.cbAddMem = &Impl::AddCmdMemory;
     for (auto& f : frames) f.cmd = dkCmdBufCreate(&cm);
     cmd = frames[slot].cmd;
-    // the swap chain
-    DkImageLayout layout;
-    MakeLayout(layout, DkImageFormat_RGBA8_Unorm,
-               DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine, width, height, 1);
-    // (not compressed: the screenshots copy the presented image, overlay included, out with the copy engine)
-    const DkImage* list[2] = {&swapImages[0], &swapImages[1]};
-    for (DkImage& img : swapImages)
-        if (!AllocImage(img, layout)) {
-            error = "deko3d: no memory for the swap chain";
-            return false;
-        }
-    DkSwapchainMaker sm;
-    dkSwapchainMakerDefaults(&sm, device, nwindowGetDefault(), list, 2);
-    swapchain = dkSwapchainCreate(&sm);
+    if (!MakeSwapchain(width, height)) {
+        error = "deko3d: no memory for the swap chain";
+        return false;
+    }
     // the device's own descriptors: a white texture, the default / presentation samplers
     {
         Tex& white = textures[nullptr];
@@ -532,6 +561,27 @@ bool DkDevice::Impl::Init(u32 width, u32 height, std::string& error) {
     s.minFilter = s.magFilter = DkFilter_Nearest;
     NewSamplerDescriptor(s);                          // kSamplerNearestClamp
     Log("deko3d: device ready, swap chain %ux%u", width, height);
+    return true;
+}
+
+bool DkDevice::Impl::MakeSwapchain(u32 width, u32 height) {
+    const int set = height > 720;
+    if (!swapSetMade[set]) {
+        DkImageLayout layout;
+        MakeLayout(layout, DkImageFormat_RGBA8_Unorm,
+                   DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine, width, height, 1);
+        // (not compressed: the screenshots copy the presented image, overlay included, out with the copy engine)
+        for (DkImage& img : swapSets[set])
+            if (!AllocImage(img, layout)) return false;
+        swapSetMade[set] = true;
+    }
+    if (swapchain) dkQueueWaitIdle(queue), dkSwapchainDestroy(swapchain);
+    swapImages[0] = swapSets[set][0], swapImages[1] = swapSets[set][1];
+    const DkImage* list[2] = {&swapSets[set][0], &swapSets[set][1]};
+    DkSwapchainMaker sm;
+    dkSwapchainMakerDefaults(&sm, device, nwindowGetDefault(), list, 2);
+    swapchain = dkSwapchainCreate(&sm);
+    windowWidth = width, windowHeight = height;
     return true;
 }
 
@@ -619,7 +669,9 @@ void DkDevice::Impl::Begin() {
     if (recording) return;
     Frame& f = frames[slot];
     if (f.submitted) {
+        const u64 t = armGetSystemTick();
         dkFenceWait(&f.fence, -1);                    // (the GPU is done with this slot's memory)
+        waitTicks += armGetSystemTick() - t;
         ReadFrameTime(slot);
     }
     cmd = f.cmd;
@@ -638,6 +690,8 @@ void DkDevice::Impl::ReadFrameTime(u32 slotIndex) {
     // (a report: the counter's value, then the timestamp; the frame's first report and the one before its present)
     const u64* r = static_cast<const u64*>(dkMemBlockGetCpuAddr(timeMem)) + slotIndex * 4;
     if (r[1] && r[3] > r[1]) gpuMs = double(dkTimestampToNs(r[3] - r[1])) / 1e6;
+    lastStats = frames[slotIndex].stats;
+    lastStats.gpuMs = gpuMs;
 }
 
 void DkDevice::Impl::Submit() {
@@ -683,6 +737,7 @@ void DkDevice::Impl::BindTarget(const Target* color, const Target* depth) {
     const DkImage* c = color ? &color->image : nullptr;
     const DkImage* z = depth ? &depth->image : nullptr;
     if (c == boundColor && z == boundDepth) return;
+    ++stats.targetBinds;
     // (another target: what was drawn before is finished and visible to sampling - a rendered texture used next)
     Barrier(true);
     DkImageView cv, zv;
@@ -703,8 +758,9 @@ bool DkDevice::Impl::MakeTarget(const Resource* key, bool depth, Target& t) {
                    t.physicalWidth, t.physicalHeight, 1);
         return AllocImage(t.image, layout);
     }
-    // (no hardware compression: the screenshot copies the back buffer out with the copy engine)
-    MakeLayout(layout, DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine,
+    // (compressed: less bandwidth for the GPU, the levels' limit after the CPU; nothing copies a target out with the
+    // copy engine - the screenshots copy the swap chain image)
+    MakeLayout(layout, DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender | DkImageFlags_HwCompression,
                t.physicalWidth, t.physicalHeight, 1);
     if (!AllocImage(t.image, layout)) return false;
     t.imageId = NewImageDescriptor(t.image);
@@ -848,6 +904,7 @@ bool DkDevice::Impl::UploadLevels(Tex& tex, const DecodedTexture& dt) {
         u8* p = Reserve(u32(src.size()), 256, gpu);
         if (!p) return false;
         std::memcpy(p, src.data(), src.size());
+        stats.uploadBytes += u32(src.size());
         DkImageView view;
         dkImageViewDefaults(&view, &tex.image);
         view.mipLevelOffset = u8(i);
@@ -927,6 +984,7 @@ u32 DkDevice::Impl::Yuy2Texture(Resource& r) {
         const DkCopyBuf cb{gpu, 0, 0};
         dkCmdBufCopyBufferToImage(cmd, &cb, &view, &rect, 0);
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        stats.uploadBytes += w * h * 4;
         Check("yuy2 upload", w, h);
     }
     return tex.imageId;
@@ -1055,7 +1113,9 @@ void DkDevice::Present() {
     d.Check("before present", swaps_);
     // The presentation: the swap chain image cleared to black, the back buffer drawn into the largest rectangle of
     // its own shape that fits, centred, with the chosen filter.
+    const u64 t = armGetSystemTick();
     const int image = dkQueueAcquireImage(d.queue, d.swapchain);
+    d.waitTicks += armGetSystemTick() - t;
     Impl::Target window;                              // (a stack object: forget the last binding first)
     window.image = d.swapImages[image];
     d.boundColor = d.boundDepth = nullptr;
@@ -1076,6 +1136,7 @@ void DkDevice::Present() {
     Impl::Frame& f = d.frames[d.slot];
     dkCmdBufReportCounter(d.cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(d.timeMem) + d.slot * 32 + 16);
     dkCmdBufSignalFence(d.cmd, &f.fence, true);
+    f.stats = d.stats, d.stats = {};
     dkQueueSubmitCommands(d.queue, dkCmdBufFinishList(d.cmd));
     dkQueuePresentImage(d.queue, d.swapchain, image);
     f.submitted = true;
@@ -1098,7 +1159,7 @@ void DkDevice::Impl::DrawOverlay() {
     if (descriptorsDirty) dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors), descriptorsDirty = false;
     const DkShader* shaders[2] = {&overlayVs, &overlayFs};
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    const f32 size[4] = {f32(windowWidth), f32(windowHeight), 0, 0};
+    const f32 size[4] = {f32(kOverlayWidth), f32(kOverlayHeight), 0, 0};   // (the overlay's space, stretched)
     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 2, overlayUbo, overlayUboSize);
     dkCmdBufPushConstants(cmd, overlayUbo, overlayUboSize, 0, sizeof size, size);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(atlasImage, kSamplerNearestClamp));
@@ -1167,9 +1228,23 @@ void DkDevice::OverlayText(f32 x, f32 y, f32 scale, u32 rgba, std::string_view t
 
 void DkDevice::OverlayClear() { impl_->overlay.clear(); }
 
-u32 DkDevice::WindowWidth() const { return impl_->windowWidth; }
-u32 DkDevice::WindowHeight() const { return impl_->windowHeight; }
+u32 DkDevice::WindowWidth() const { return kOverlayWidth; }
+u32 DkDevice::WindowHeight() const { return kOverlayHeight; }
+
+bool DkDevice::SetWindowSize(u32 width, u32 height) {
+    Impl& d = *impl_;
+    if (!d.device || (width == d.windowWidth && height == d.windowHeight)) return true;
+    if (d.recording) d.Submit();                      // (nothing of this frame refers to the swap chain yet)
+    if (!d.MakeSwapchain(width, height)) return false;
+    for (auto& f : d.frames) f.submitted = false;     // (MakeSwapchain waited for the GPU)
+    SetRenderScale(d.autoScale ? 0.0 : d.fixedScale);
+    Log("deko3d: swap chain %ux%u, render scale %.3f", width, height, d.scaleX);
+    return true;
+}
 double DkDevice::GpuMilliseconds() const { return impl_->gpuMs; }
+u64 DkDevice::WaitTicks() const { return impl_->waitTicks; }
+
+DkDevice::FrameStats DkDevice::LastFrameStats() const { return impl_->lastStats; }
 u64 DkDevice::ImageBytes() const { return impl_->imageBytes; }
 
 void DkDevice::SetFilter(Filter filter) { impl_->filter = filter; }
@@ -1186,7 +1261,8 @@ void DkDevice::SetRenderScale(double factor) {
     // the swap chain's rectangle of the canvas's shape, in canvas units (the snap: as D3D11Device)
     const Resource* bb = backBuffer();
     const u32 w = std::max(bb->width, 1u), h = std::max(bb->height, 1u);
-    const double s = std::min(double(d.windowWidth) / w, double(d.windowHeight) / h);
+    // (at most kMaxAutoScale: docked, 2.25 would cost the GPU 2.25 times the pixels at twice the clock)
+    const double s = std::min({double(d.windowWidth) / w, double(d.windowHeight) / h, kMaxAutoScale});
     const bool snapX = std::labs(std::lround(w * s) - long(d.windowWidth)) <= 1;
     const bool snapY = std::labs(std::lround(h * s) - long(d.windowHeight)) <= 1;
     d.ApplyScale(snapX ? double(d.windowWidth) / w : s, snapY ? double(d.windowHeight) / h : s);
@@ -1230,56 +1306,60 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
         const u32 sz = (fvf >> (16 + 2 * i)) & 3;
         dims[i] = sz == 0 ? 2 : sz == 1 ? 3 : sz == 2 ? 4 : 1;
     }
-    d.verts.resize(n);
-    for (u32 v = 0; v < n; ++v) {
-        const u8* p = src.data() + size_t(lo + v) * streamStride;
-        CVertex& c = d.verts[v];
-        std::memset(&c, 0, sizeof c);
-        const u32 pc = rhw ? 4 : 3;
-        std::memcpy(c.pos, p, pc * 4);
-        if (!rhw) c.pos[3] = 1;
-        p += pc * 4;
-        if (fvf & 0x020) p += 4;                      // (PSIZE)
-        if (hasN) std::memcpy(c.nrm, p, 12), p += 12;
-        if (hasD) {
-            u32 a;
-            std::memcpy(&a, p, 4);
-            Color(a, c.d0);
-            p += 4;
-        }
-        if (hasS) {
-            u32 a;
-            std::memcpy(&a, p, 4);
-            Color(a, c.d1);
-            p += 4;
-        }
-        for (u32 t = 0; t < texCount && t < 4; ++t) {
-            std::memcpy(c.uv[t], p, dims[t] * 4);
-            p += dims[t] * 4;
-        }
+    // The vertices go to the GPU as the game wrote them (the referenced range, one copy): the attributes read the
+    // FVF layout (D3DCOLOR as BGRA bytes). An element the FVF lacks is a fixed attribute; the shader reads one only
+    // behind its misc2 flags, or as a texture set past the FVF's count (zero, as before).
+    const u32 pc = rhw ? 4 : 3;
+    DkVtxAttribState attribs[8] = {};
+    u32 offset = pc * 4;
+    attribs[0] = {0, 0, 0, rhw ? DkVtxAttribSize_4x32 : DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0};
+    if (fvf & 0x020) offset += 4;                     // (PSIZE)
+    auto fixed = [](DkVtxAttribState& a) { a = {0, 1, 0, DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0}; };
+    if (hasN) attribs[1] = {0, 0, offset, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0}, offset += 12;
+    else fixed(attribs[1]);
+    if (hasD) attribs[2] = {0, 0, offset, DkVtxAttribSize_4x8, DkVtxAttribType_Unorm, 1}, offset += 4;
+    else fixed(attribs[2]);
+    if (hasS) attribs[3] = {0, 0, offset, DkVtxAttribSize_4x8, DkVtxAttribType_Unorm, 1}, offset += 4;
+    else fixed(attribs[3]);
+    static constexpr DkVtxAttribSize kUvSize[5] = {DkVtxAttribSize_1x32, DkVtxAttribSize_1x32, DkVtxAttribSize_2x32,
+                                                   DkVtxAttribSize_3x32, DkVtxAttribSize_4x32};
+    for (u32 t = 0; t < 4; ++t) {
+        if (t < texCount) attribs[4 + t] = {0, 0, offset, kUvSize[dims[t]], DkVtxAttribType_Float, 0}, offset += dims[t] * 4;
+        else fixed(attribs[4 + t]);
     }
-    // the primitive (Xbox numbering); fans and quads as lists
+    // the primitive (Xbox numbering): lists and strips draw the game's indices as they are (16-bit, the range's
+    // first vertex as the base); fans, polygons and quads become lists
     d.idx.clear();
-    auto at = [&](u32 i) -> u32 { return list ? u32(list[i]) + baseVertex - lo : start + i - lo; };
     DkPrimitive topo = DkPrimitive_Triangles;
+    bool direct = true;
     switch (primitive) {
-    case PT_POINTLIST: topo = DkPrimitive_Points; for (u32 i = 0; i < count; ++i) d.idx.push_back(at(i)); break;
-    case PT_LINELIST: topo = DkPrimitive_Lines; for (u32 i = 0; i < count; ++i) d.idx.push_back(at(i)); break;
-    case PT_LINESTRIP: topo = DkPrimitive_LineStrip; for (u32 i = 0; i < count; ++i) d.idx.push_back(at(i)); break;
-    case PT_TRIANGLELIST: for (u32 i = 0; i < count; ++i) d.idx.push_back(at(i)); break;
-    case PT_TRIANGLESTRIP: topo = DkPrimitive_TriangleStrip; for (u32 i = 0; i < count; ++i) d.idx.push_back(at(i)); break;
+    case PT_POINTLIST: topo = DkPrimitive_Points; break;
+    case PT_LINELIST: topo = DkPrimitive_Lines; break;
+    case PT_LINESTRIP: topo = DkPrimitive_LineStrip; break;
+    case PT_TRIANGLELIST: break;
+    case PT_TRIANGLESTRIP: topo = DkPrimitive_TriangleStrip; break;
     case PT_TRIANGLEFAN:
     case PT_POLYGON:
-        for (u32 i = 2; i < count; ++i) d.idx.insert(d.idx.end(), {at(0), at(i - 1), at(i)});
+    case PT_QUADLIST: {
+        direct = false;
+        auto at = [&](u32 i) -> u32 { return list ? u32(list[i]) + baseVertex - lo : start + i - lo; };
+        if (primitive == PT_QUADLIST) {
+            d.idx.resize(count / 4 * 6);
+            u32* o = d.idx.data();
+            for (u32 i = 0; i + 3 < count; i += 4, o += 6)
+                o[0] = at(i), o[1] = at(i + 1), o[2] = at(i + 2), o[3] = at(i), o[4] = at(i + 2), o[5] = at(i + 3);
+        } else {
+            d.idx.resize(count > 2 ? (count - 2) * 3 : 0);
+            u32* o = d.idx.data();
+            for (u32 i = 2; i < count; ++i, o += 3) o[0] = at(0), o[1] = at(i - 1), o[2] = at(i);
+        }
+        if (d.idx.empty()) return;
         break;
-    case PT_QUADLIST:
-        for (u32 i = 0; i + 3 < count; i += 4) d.idx.insert(d.idx.end(), {at(i), at(i + 1), at(i + 2), at(i), at(i + 2), at(i + 3)});
-        break;
+    }
     default: NotPorted("DkDevice: a primitive type (line loops, quad strips)"); return;
     }
-    if (d.idx.empty()) return;
     if (diagnostics_ && swaps_ < 3) {
-        const f32* p = d.verts[0].pos;
+        const f32* p = reinterpret_cast<const f32*>(src.data() + size_t(lo) * streamStride);
         Log("diag draw %u: frame %u fvf 0x%x prim %u count %u verts %u target %s %ux%u vp %u,%u %ux%u z %u zw %u "
             "cull 0x%x cw 0x%x blend %u alphatest %u colorop0 %u tex0 %s v0 (%.2f %.2f %.4f %.4f)",
             draws_, swaps_, fvf, primitive, count, n, renderTarget == backBuffer() ? "back" : "other",
@@ -1388,7 +1468,8 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
     cb.lightCount[0] = s32(nl);
 
     // ---- the data: vertices and indices in this frame's ring ----
-    const u32 vbytes = u32(d.verts.size() * sizeof(CVertex)), ibytes = u32(d.idx.size() * 4);
+    const u32 vbytes = n * streamStride;
+    const u32 ibytes = direct ? (list ? count * 2 : 0) : u32(d.idx.size() * 4);
     const u32 ioffset = (vbytes + 15) & ~15u;         // (one reservation: a ring flush never separates the two)
     DkGpuAddr vgpu;
     u8* vp = d.Reserve(ioffset + ibytes, 16, vgpu);
@@ -1397,8 +1478,9 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
         return;
     }
     const DkGpuAddr igpu = vgpu + ioffset;
-    std::memcpy(vp, d.verts.data(), vbytes);
-    std::memcpy(vp + ioffset, d.idx.data(), ibytes);
+    std::memcpy(vp, src.data() + size_t(lo) * streamStride, vbytes);
+    ++d.stats.draws, d.stats.vertices += n, d.stats.blended += rs[RS_ALPHABLENDENABLE] != 0;
+    if (ibytes) std::memcpy(vp + ioffset, direct ? static_cast<const void*>(list) : d.idx.data(), ibytes);
 
     // ---- the fixed state ----
     d.BindTarget(ct, dt);
@@ -1456,28 +1538,27 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
 
     // ---- the draw ----
     if (d.descriptorsDirty) dkCmdBufBarrier(d.cmd, DkBarrier_None, DkInvalidateFlags_Descriptors), d.descriptorsDirty = false;
-    const DkShader* shaders[2] = {&d.vs, &d.fs};
+    const int simple = SimpleSetup(cb);
+    if (simple >= 0) cb.stageMisc[0][3] = simple, ++d.stats.simple;
+    const DkShader* shaders[2] = {&d.vs, simple >= 0 ? &d.simpleFs : &d.fs};
     dkCmdBufBindShaders(d.cmd, DkStageFlag_GraphicsMask, shaders, 2);
     dkCmdBufBindUniformBuffer(d.cmd, DkStage_Vertex, 0, d.drawUbo, d.drawUboSize);
     dkCmdBufBindUniformBuffer(d.cmd, DkStage_Fragment, 0, d.drawUbo, d.drawUboSize);
     dkCmdBufPushConstants(d.cmd, d.drawUbo, d.drawUboSize, 0, sizeof cb, &cb);
     dkCmdBufBindTextures(d.cmd, DkStage_Fragment, 0, handles, 4);
-    static const DkVtxAttribState attribs[8] = {
-        {0, 0, offsetof(CVertex, pos), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(CVertex, nrm), DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(CVertex, d0), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(CVertex, d1), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(CVertex, uv[0]), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(CVertex, uv[1]), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(CVertex, uv[2]), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
-        {0, 0, offsetof(CVertex, uv[3]), DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
-    };
-    static const DkVtxBufferState buffer = {sizeof(CVertex), 0};
+    const DkVtxBufferState buffer = {streamStride, 0};
     dkCmdBufBindVtxAttribState(d.cmd, attribs, 8);
     dkCmdBufBindVtxBufferState(d.cmd, &buffer, 1);
     dkCmdBufBindVtxBuffer(d.cmd, 0, vgpu, vbytes);
-    dkCmdBufBindIdxBuffer(d.cmd, DkIdxFormat_Uint32, igpu);
-    dkCmdBufDrawIndexed(d.cmd, topo, u32(d.idx.size()), 1, 0, 0, 0);
+    if (!direct) {
+        dkCmdBufBindIdxBuffer(d.cmd, DkIdxFormat_Uint32, igpu);
+        dkCmdBufDrawIndexed(d.cmd, topo, u32(d.idx.size()), 1, 0, 0, 0);
+    } else if (list) {                                // (index + baseVertex - lo: the vertex in the copied range)
+        dkCmdBufBindIdxBuffer(d.cmd, DkIdxFormat_Uint16, igpu);
+        dkCmdBufDrawIndexed(d.cmd, topo, count, 1, 0, s32(baseVertex) - s32(lo), 0);
+    } else {
+        dkCmdBufDraw(d.cmd, topo, count, 1, 0, 0);
+    }
     d.Check("draw", draws_, fvf, primitive);
     ++draws_;
 }

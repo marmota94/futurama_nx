@@ -159,6 +159,16 @@ void Trainer::Activate(int page, int action, int delta) {
     }
 }
 
+void Trainer::Warp(int code) {
+    if (code >= 0 && code < int(levels_.size())) Activate(kLevels, code, 0);
+}
+
+void Trainer::Cheat(int cheat) {
+    if (cheat >= 0 && cheat <= kSkipIntermissions) Activate(kCheats, cheat, 0);
+}
+
+void Trainer::SkipMovie() { Activate(kDev, kSkipMovie, 0); }
+
 GameControl Trainer::Update(const NxGamepads& pads) {
     const u64 held = pads.Held(), down = pads.Down();
     if ((held & HidNpadButton_Minus) && (down & HidNpadButton_R)) {

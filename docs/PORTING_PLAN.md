@@ -278,6 +278,52 @@ Done when: music, SFX, speech in all 5 languages and movie audio play with no un
 
 ### M5: performance
 
+State (2026-12-01): **done when met handheld** (decision: the docked check moves to M6, with the widescreen
+work; the docked code is in but not run). Measured with nobody at the Switch: autotest `bench` warps through all 22
+level codes (the trainer's warp, intro movie skipped, walking and attacking with health refilled, 50 s each), and
+`tools/bench_report.py` sums the 5 s log lines per level. Stock clocks, render scale 1.5x (960 x 720):
+
+| | Before M5 | After M5 |
+|---|---|---|
+| CPU per frame (main thread, waits excluded), level average | 4.3-12.0 ms (1-1 heaviest) | 3.6-9.8 ms |
+| GPU per frame, peak | 17.9 ms (world 2) | 7.0 ms |
+| Frames the display missed in steady play, per level (35 s) | 0-15 | 0 |
+
+The remaining long frames are loads (the warp, a respawn) and the first frame after a movie is skipped; App::Frame
+then runs up to 5 game steps to catch up, as on the PC. Movies: 60 fps (the front-end movie is ~4% of a frame).
+The audio mix (core 2) peaks at 4.9 ms of its 5.3 ms buffer in 1-1, as in M4, with no underrun.
+
+What it took (measured, in order of effect):
+
+- GPU (fill-bound: a 1x render scale halved its time): `shaders/simple.frag`, the fixed-function pixel stage for
+  the commonest stage setups (stage 0 alone with DIFFUSE / TEXTURE / their MODULATE; texture 0 plus an ADDed
+  texture 1), picked per draw (`SimpleSetup` in DkDevice.cpp), same results; about 80% of the draws. The general
+  program's per-argument select chain was the cost. Colour render targets are compressed (no measurable change).
+- CPU: DkDevice draws upload the game's vertices as they are (one copy of the referenced range; the attributes read
+  the FVF layout, D3DCOLOR as BGRA bytes) and its 16-bit indices as they are, instead of converting every vertex to
+  a 124-byte canonical one per draw: 1-1 from 12.0 to 8.8 ms. `-O3` for everything (no fast-math: the float
+  results stay those of `-O2`).
+- Measurement: the 5 s log line has CPU ms without the waits for the GPU / vsync (DkDevice::WaitTicks), GPU ms
+  average / max, the longest frame and the level; frames over 16 ms CPU or 15 ms GPU are logged with their game
+  steps / draws / blended draws / uploads. `src/nx/NxProfiler.h`: a sampling profiler (a core-1 thread reads the
+  main thread's PC every ms), reported per level by autotest `profile` / `bench`, resolved by
+  `tools/profile_report.py`.
+
+Found on the way: a thread still running when the app quits crashes the next build (hbl loads it into the same
+process: an instruction abort in unmapped code), so the profiler's thread is joined before exit.
+
+Docked (written, not run on the Switch): appletGetOperationMode each frame; docked the swap chain is 1920 x 1080
+and the render scale auto 2x (1280 x 960; 2.25x would cost the GPU 2.25 times the pixels at twice the clock); the
+overlay keeps its 1280 x 720 layout, stretched.
+
+Not done: the heap grew from 155 to 633 MB over M4's 30-minute soak; every full tour (22 level loads) ends at
+553-555 MB (the same in three runs: no growth between runs, but no leak check yet).
+
+Tried and dropped: Status Monitor's FPS counter. SaltyNX does not inject into a title takeover (hbloader) and hooks
+only NVN / EGL / Vulkan presents, so the game would publish its own NX-FPS block in SaltyNX's shared memory; but the
+SaltySD port (one session) refuses the game with 0x10801 (limit reached) while it runs, even after 200 retries
+(SaltyNX 1.8.1). The trainer's perf overlay shows the fps instead.
+
 Measure first: the perf overlay (M3) shows fps, game ms, audio-mix ms, movie-decode ms, GPU ms (timestamp
 counters) and draws per frame. Per-level averages go to `log.txt`.
 

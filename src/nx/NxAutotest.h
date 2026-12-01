@@ -9,6 +9,15 @@
 //                                   frames (default 6): the port's own keys (the trainer), not the game's pad
 //   quit <frame>                    the game quits (the log and the screenshots are complete)
 //   record <seconds>                the sound output's first <seconds> from the start to audio.wav (NxAudio.h)
+//   warp <frame> <code>             the trainer's level warp to level code 0-21 (NxTrainer.h)
+//   cheat <frame> <n>               the trainer's cheat n: 0 health, 1 ammo, 2 lives, 3 charge, 4 invulnerable, ...
+//   skipmovie <frame>               the trainer's skip movie (when one plays)
+//   scale <frame> <factor>          the render scale (DkDevice::SetRenderScale; 0 = auto)
+//   profile <frame> <frames>        the main thread sampled for <frames> frames (NxProfiler.h), then reported
+//   bench <frame> <frames> [<first> <last>]   the level tour (M5's measurement): from <frame>, every level code
+//                                   first..last (default 0..21) in turn for <frames> frames each: the warp, its
+//                                   intro movie skipped, then walking and attacking with health refilled; each
+//                                   level profiled from 1200 frames after its warp
 // Lines starting with # are comments.
 //
 // The same script can come as a program argument (tools/deploy.sh --autotest, sent with the build: no file copy
@@ -35,6 +44,13 @@ public:
     u64 RawInput(u32 frame) const;                    // (HidNpadButton_* bits)
     bool Quit(u32 frame) const { return active_ && quit_ && frame >= quitFrame_; }
     u32 RecordSeconds() const { return recordSeconds_; }   // (0: none)
+    // The trainer / device actions due this frame (warp, cheat, skipmovie, scale), in script order.
+    struct Action {
+        u32 frame;
+        std::string command;
+        f32 value;
+    };
+    std::vector<Action> Actions(u32 frame) const;
 
 private:
     struct Press {
@@ -50,6 +66,8 @@ private:
         u64 buttons;
     };
     std::vector<RawPress> raw_;
+    std::vector<Action> actions_;
+    void Bench(u32 start, u32 frames, u32 first, u32 last);
 };
 
 }  // namespace fut::nx
