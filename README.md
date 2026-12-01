@@ -9,7 +9,8 @@ Status: **M6 done**. The game boots on the Switch and every level loads and play
 sound through audout (music, SFX, speech, movie audio). At stock clocks (CPU 1020 MHz) 18 of 21 levels hold 60 fps
 docked and 17 handheld; level 1-6 drops to 52 fps docked and 30 fps handheld (open, see the plan's M6 state). The
 trainer overlay (hold - and press R) has cheats, level select, the aspect and the perf overlay. See
-[docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
+[docs/PORTING_PLAN.md](docs/PORTING_PLAN.md). Install with the
+[web installer](https://marmota94.github.io/futurama_nx_installer/) (see [Install](#install)).
 
 ## Milestones (in order)
 
@@ -53,7 +54,16 @@ futurama_nx/
         └── saves/             save games
 ```
 
-## On the Switch
+## Install
+
+The easiest way: the **web installer**, <https://marmota94.github.io/futurama_nx_installer/>. It turns your own copy
+of the game (an Xbox disc image, `.iso` Redump or XISO, or the extracted folder with `default.xbe`) into
+`futurama_nx.zip`, the SD card package, inside the browser: your game files are not uploaded anywhere. Extract the
+ZIP to the SD card's root (merged with the `switch/` folder already there), then start futurama_nx from the
+Homebrew Menu or sphaira with **title takeover** (hold R while starting a game). To update, replace only
+`switch/futurama_nx/futurama_nx.nro`; `game/` and `saves/` stay.
+
+## On the Switch (by hand)
 
 Working directory: `sdmc:/switch/futurama_nx/`.
 
