@@ -1,0 +1,51 @@
+diff --git a/src/render/xd3d/XD3DDevice.cpp b/src/render/xd3d/XD3DDevice.cpp
+index 6d712e8..d1ae8e0 100644
+--- a/src/render/xd3d/XD3DDevice.cpp
++++ b/src/render/xd3d/XD3DDevice.cpp
+@@ -145,7 +145,11 @@ void XD3DDevice::AddRef(Resource* r) {
+     if (r) ++r->refs;
+ }
+ void XD3DDevice::Release(Resource* r) {
+-    if (r && r->refs) --r->refs;
++    if (!r || !r->refs || --r->refs || r == frameBuffers_[0] || r == frameBuffers_[1]) return;
++    r->freed = true;
++    if (r != indices && r != streamSource) std::vector<u8>().swap(r->data);   // (still bound: indexData points in)
++    OnResourceFreed(r);
++    if (r->parent) Release(r->parent);                // a surface: its texture's reference
+ }
+ 
+ void XD3DDevice::SetRenderTarget(Resource* color, Resource* depth) {
+diff --git a/src/render/xd3d/XD3DDevice.h b/src/render/xd3d/XD3DDevice.h
+index e621d18..02b4242 100644
+--- a/src/render/xd3d/XD3DDevice.h
++++ b/src/render/xd3d/XD3DDevice.h
+@@ -35,6 +35,7 @@ struct Resource {
+     bool rendered = false;                            // a render target's texture (GPU-written content)
+     const void* source = nullptr;                     // a texture's engine object (the NiSourceTexture: the backend's texels)
+     u32 revision = 0;                                 // a texture's LockRect count (a backend re-uploads changed texels)
++    bool freed = false;                               // (port) the last reference released: `data` emptied
+ };
+ 
+ class XD3DDevice {
+@@ -103,7 +104,11 @@ public:
+     virtual u8* Lock2(Resource* vb, u32 flags);       // D3DVertexBuffer_Lock2: the data
+     virtual void GetDesc(Resource* vb);               // D3DVertexBuffer_GetDesc (recorded only)
+     virtual void AddRef(Resource* r);
+-    virtual void Release(Resource* r);                // (memory is never reused: handles are never reused either)
++    // D3DResource_Release: the last reference frees the contents (`data`) and, for a texture's surface, releases its
++    // texture (GetSurfaceLevel2's reference), as the XDK does. (port) The Resource itself is kept (`freed`): its
++    // address and handle stay unique, so pointers the renderer still holds compare and read safely (no data). The
++    // frame buffers are never freed.
++    virtual void Release(Resource* r);
+ 
+     virtual void SetRenderTarget(Resource* color, Resource* depth);
+     virtual void SetViewport(const D3DVIEWPORT8& vp);
+@@ -135,6 +140,8 @@ public:
+     Resource* FindResource(const void* p, ResourceKind kind) const;
+ 
+ protected:
++    // (port) A resource's last reference went: a backend frees what it made for it (r->data is already empty).
++    virtual void OnResourceFreed(Resource*) {}
+     Resource* NewResource(ResourceKind kind);
+     std::vector<std::unique_ptr<Resource>> resources_;
+     u32 counts_[5] = {};                              // per handle prefix: vb, ib, tex (cube textures too), surf, pal

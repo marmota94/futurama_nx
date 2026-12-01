@@ -2,6 +2,9 @@
 // decompiled renderer), on the Switch: the deko3d backend (nx/DkDevice.h) instead of D3D11, libnx pads
 // (nx/NxGamepads.h), fixed paths on the SD card (nx/NxLauncher.h), the clock from armGetSystemTick.
 //
+// Widescreen as upstream's --aspect (engine/ni/ScreenCanvas.h): the canvas 854 x 480 at 16:9 (the default) or the
+// original's 640 x 480 at 4:3, from config.ini (nx/NxConfig.h) or the launch argument aspect=16:9 / aspect=4:3.
+//
 // Sound: the upstream SdlSoundBackend through audout (nx/NxAudio.h: the SDL shim's audio stream, pulled by a thread
 // on core 2). Without audout it runs offline as upstream does (each frame's samples rendered and dropped, so the game
 // logic still sees voices end). Saves go to sdmc:/switch/futurama_nx/saves.
@@ -11,7 +14,7 @@
 // (nx/NxAutotest.h). Without a disc, the reason is shown on a text screen, which closes itself after 10 s.
 //
 // The trainer (nx/NxTrainer.h: hold - and press R) pauses the game, applies the game's own cheat codes, warps to a
-// level, and has the dev options (perf overlay, frame step, speed, wireframe, render scale, screenshots).
+// level, and has the dev options (perf overlay, frame step, speed, wireframe, render scale, aspect, screenshots).
 #include "core/XbeImage.h"
 #include "core/fs/Vfs.h"
 #include "engine/ni/ScreenCanvas.h"
@@ -22,6 +25,7 @@
 #include "nx/DkDevice.h"
 #include "nx/NxAudio.h"
 #include "nx/NxAutotest.h"
+#include "nx/NxConfig.h"
 #include "nx/NxDevLoop.h"
 #include "nx/NxGamepads.h"
 #include "nx/NxLauncher.h"
@@ -148,13 +152,26 @@ int main(int argc, char** argv) {
     else if (autotest.Load(scriptFile)) std::remove(scriptFile.c_str());
     if (autotest.Active()) mkdir((std::string(nx::kHomeDir) + "/shots").c_str(), 0777);
 
-    // ---- the device (the canvas 640 x 480: 4:3, the original's; the widescreen option is M6) ----
+    // ---- the device (the canvas round(480 x aspect) x 480: 854 at 16:9, 640 at 4:3, the original's) ----
     nx::DkDevice device;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "diag") device.SetDiagnostics(true), nx::Log("diagnostics on");
-    ni::ScreenCanvas::width = 640;
-    device.SetCanvasSize(640, ni::ScreenCanvas::kHeight);
-    device.SetRenderScale(0);                         // auto: the swap chain's 4:3 rectangle (960 x 720 handheld)
+    {   // the aspect: config.ini's (nx/NxConfig.h), or the argument aspect=16:9 / aspect=4:3 (autotest runs)
+        nx::Config config;
+        config.Load();
+        std::string text = config.Get("aspect", nx::kDefaultAspect);
+        for (int i = 1; i < argc; ++i)
+            if (std::string a = argv[i]; a.rfind("aspect=", 0) == 0) text = a.substr(7);
+        if (nx::ParseAspect(text) <= 0) {
+            nx::Log("aspect '%s' not understood: %s", text.c_str(), nx::kDefaultAspect);
+            text = nx::kDefaultAspect;
+        }
+        const double aspect = nx::ParseAspect(text);
+        ni::ScreenCanvas::width = nx::CanvasWidth(aspect);
+        device.SetCanvasSize(ni::ScreenCanvas::width, ni::ScreenCanvas::kHeight);   // (before Init, as upstream)
+        nx::Log("canvas %u x %u (aspect %s)", ni::ScreenCanvas::width, ni::ScreenCanvas::kHeight, text.c_str());
+    }
+    device.SetRenderScale(0);                         // auto: the canvas's shape fitted to the swap chain
     // (docked: 1920 x 1080, the canvas at 2x; the mode is followed every frame)
     bool docked = appletGetOperationMode() == AppletOperationMode_Console;
     if (!device.Init(docked ? 1920 : 1280, docked ? 1080 : 720, error)) return finish(Fail(error));
@@ -184,7 +201,14 @@ int main(int argc, char** argv) {
         return vfs.ReadFile(path, out);
     });
     game::app::AppServices sv;
-    sv.readFile = [&](const std::string& path, std::vector<u8>& out) { return vfs.ReadFile(path, out); };
+    // (the game's reads timed: a long frame's share spent reading the SD card, M6 item 15)
+    u64 readTicks = 0, readBytes = 0;
+    sv.readFile = [&](const std::string& path, std::vector<u8>& out) {
+        const u64 t = armGetSystemTick();
+        const bool ok = vfs.ReadFile(path, out);
+        readTicks += armGetSystemTick() - t, readBytes += out.size();
+        return ok;
+    };
     sv.streamFile = sv.readFile;
     sv.sound = &sound;
     sv.movies = &movies;
@@ -219,6 +243,7 @@ int main(int argc, char** argv) {
     u32 slowFrames = 0;
     s32 profileEnd = -1;                              // (autotest profile: the frame its report is due)
     std::string profileLabel = "start";
+    u64 readAtFrame = 0, bytesAtFrame = 0;            // (the reads before this frame: readTicks, readBytes)
     s32 f = 0;
     for (;; ++f) {
         const u64 before = armGetSystemTick();
@@ -249,8 +274,12 @@ int main(int argc, char** argv) {
         const nx::GameControl control = trainer.Update(gamepads);
         if (const std::string shot = autotest.Screenshot(u32(f)); !shot.empty()) device.RequestScreenshot(shot);
         for (const nx::Autotest::Action& a : autotest.Actions(u32(f))) {
-            if (a.command == "warp") trainer.Warp(int(a.value)), profileLabel = "code" + std::to_string(int(a.value));
-            else if (a.command == "profile") nx::ProfilerInit(), nx::ProfilerStart(), profileEnd = f + s32(a.value);
+            if (a.command == "warp") {                // (the memory before each warp: M6 item 14, the heap per level)
+                profileLabel = "code" + std::to_string(int(a.value));
+                LogMemory(("before warp to " + profileLabel).c_str());
+                nx::Log("image memory: %llu MB", (unsigned long long)(device.ImageBytes() >> 20));
+                trainer.Warp(int(a.value));
+            } else if (a.command == "profile") nx::ProfilerInit(), nx::ProfilerStart(), profileEnd = f + s32(a.value);
             else if (a.command == "cheat") trainer.Cheat(int(a.value));
             else if (a.command == "skipmovie") trainer.SkipMovie();
             else if (a.command == "scale") device.SetRenderScale(a.value), nx::Log("render scale %.3f", device.RenderScale());
@@ -289,8 +318,10 @@ int main(int argc, char** argv) {
                     "%u KB uploaded", f, g.gpuMs, g.draws, g.blended, g.simple, g.vertices, g.targetBinds,
                     g.uploadBytes >> 10);
         if (Seconds(busy) > 0.016)
-            nx::Log("slow frame %d: cpu %.2f ms, %u game steps, %u draws", f, Seconds(busy) * 1000.0, app.lastSteps,
-                    frameDraws);
+            nx::Log("slow frame %d: cpu %.2f ms, %u game steps, %u draws, %.2f ms reading %llu KB", f,
+                    Seconds(busy) * 1000.0, app.lastSteps, frameDraws, Seconds(readTicks - readAtFrame) * 1000.0,
+                    (unsigned long long)((readBytes - bytesAtFrame) >> 10));
+        readAtFrame = readTicks, bytesAtFrame = readBytes;
         if (Seconds(t1 - second) >= 5.0) {
             const double s = Seconds(t1 - second);
             const u32 n = std::max(framesThisSecond, 1u);

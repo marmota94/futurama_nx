@@ -7,8 +7,8 @@
 // The frame: the commands of one game frame go into one command list, submitted at Swap with the presentation (the
 // back buffer drawn into the largest rectangle of its shape in the swap chain image, black around it). Two frames in
 // flight: each has its command memory and a data ring (vertices, indices, texture uploads) and a fence; a ring that
-// fills mid-frame submits what it has and waits for the GPU (rare). Resources are never freed upstream, so textures
-// and render targets live in bump-allocated image memory with permanent descriptor slots.
+// fills mid-frame submits what it has and waits for the GPU (rare). Textures and render targets live in chunks of image
+// memory with descriptor slots; a resource's last Release (OnResourceFreed) gives both back once the GPU is done.
 #pragma once
 
 #include "render/xd3d/XD3DDevice.h"
@@ -72,12 +72,15 @@ public:
         u32 simple = 0;                               // (draws with shaders/simple.frag)
     };
     FrameStats LastFrameStats() const;
-    u64 ImageBytes() const;
+    u64 ImageBytes() const;                           // (the live images', the swap chain's included)
 
     void Clear(u32 count, const render::xd3d::D3DRECT* rects, u32 flags, u32 color, f32 z, u32 stencil) override;
     void Swap(u32 flags) override;
     void DrawVertices(u32 primitive, u32 start, u32 count) override;
     void DrawIndexedVertices(u32 primitive, u32 count, const u16* data) override;
+
+protected:
+    void OnResourceFreed(render::xd3d::Resource* r) override;
 
 private:
     struct Impl;

@@ -4,10 +4,11 @@ A Nintendo Switch (homebrew, `.nro`) port of **Futurama (Xbox, 2003)**, built on
 [hiburn8/futurama-the-game-the-recomp](https://github.com/hiburn8/futurama-the-game-the-recomp), a full C++
 decompilation of the original Xbox game (CC0).
 
-Status: **M5 done (handheld)**. The game boots on the Switch and every level loads and plays at 60 fps handheld at
-stock clocks (all 22 level codes measured: no dropped frame in steady play), drawn by the deko3d backend, with sound
-through audout (music, SFX, speech, movie audio). The trainer overlay (hold - and press R) has cheats, level select
-and the perf overlay. Docked 1080p is written, to be checked with M6. See [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
+Status: **M6 in progress (widescreen done handheld)**. The game boots on the Switch and every level loads and plays
+at 60 fps handheld at stock clocks, at 16:9 (854 x 480, Hor+, the HUD at the screen's edges) or 4:3, drawn by the
+deko3d backend, with sound through audout (music, SFX, speech, movie audio). The trainer overlay (hold - and press R)
+has cheats, level select, the aspect and the perf overlay. Docked 1080p is written, to be checked on the Switch. See
+[docs/PORTING_PLAN.md](docs/PORTING_PLAN.md).
 
 ## Milestones (in order)
 
@@ -79,6 +80,21 @@ copies it to `build/base` and applies `patches/*.patch`.
 2. Each build: open hbmenu, press Y (netloader), then
    `docker run --rm -it -p 28771:28771 -v "%cd%":/src -w /src devkitpro/devkita64:20260219 tools/deploy.sh`.
    The `.nro` is sent and started; its output shows in the terminal and goes to `sdmc:/switch/futurama_nx/log.txt`.
+
+## Settings
+
+`sdmc:/switch/futurama_nx/config.ini`, `key = value` lines (`#` or `;` start a comment). A missing file or key is
+the default. The trainer's Dev page writes it, keeping the rest of the file.
+
+| Key | Values | Default | |
+|-----|--------|---------|---|
+| `aspect` | `16:9`, `4:3` | `16:9` | The picture's shape, read at start (a change needs a restart). 16:9 shows more of the world at the sides (Hor+), with the HUD at the screen's edges; movies and the 4:3 menus' pictures are centred with black beside them. 4:3 is the original's picture, unchanged, with black bars on the Switch's screen. |
+
+A launch argument `aspect=4:3` (or `16:9`) overrides the file for one run (`tools/deploy.sh --aspect 4:3`).
+
+Widescreen and the levels: the levels were built for 4:3, so 16:9 may show what was meant to be off-screen at the
+sides. At the start of all 22 level codes (screenshots of every one, two camera angles each) no edge of the world or
+unfinished geometry shows; anything found while playing goes in this list.
 
 ## Legal
 

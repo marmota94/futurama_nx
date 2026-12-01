@@ -158,6 +158,7 @@ list(TRANSFORM FUT_KEPT_SOURCES PREPEND "${FUT_BASE_DIR}/")
 add_library(fut_nx STATIC
     src/nx/NxLog.cpp
     src/nx/NxLauncher.cpp
+    src/nx/NxConfig.cpp
     src/nx/NxDevLoop.cpp
     src/nx/NxGamepads.cpp
     src/nx/NxAutotest.cpp

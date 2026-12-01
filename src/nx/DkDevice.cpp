@@ -232,7 +232,7 @@ void DebugCallback(void*, const char* context, DkResult result, const char* mess
     Log("deko3d: %s: %s (result %d)", context ? context : "", message ? message : "", int(result));
 }
 
-constexpr u32 kMaxImages = 16384;                     // image descriptor slots (textures and targets, never freed)
+constexpr u32 kMaxImages = 16384;                     // image descriptor slots (textures, targets; freed ones reused)
 constexpr u32 kMaxSamplers = 1024;
 constexpr u32 kRingSize = 32u << 20;                  // per frame in flight: vertices, indices, texture uploads
 constexpr u32 kCmdChunk = 4u << 20;                   // command memory, added as needed
@@ -272,8 +272,23 @@ struct DkDevice::Impl {
     DkSamplerDescriptor* samplerDescs = nullptr;
     u32 nextImage = 1, nextSampler = kFirstGameSampler;
     bool descriptorsDirty = true;
-    std::vector<DkMemBlock> imageChunks;              // bump allocator for images (never freed, as upstream)
-    u32 imageChunkUsed = 0;
+    // Image memory: chunks of kImageChunk (or of one image's size), destroyed only with the device; an image takes
+    // the first free span it fits in (aligned). A freed resource's image and descriptor slot wait in `retired` until
+    // the GPU is done with the frames that may use them (kFrames presents), then go back to `freeSpans` /
+    // `freeImages` (the levels repeat their texture sizes: the memory stays near one level's high-water mark).
+    std::vector<DkMemBlock> imageChunks;
+    struct ImageMem {
+        u32 chunk = 0, offset = 0, size = 0;          // (size 0: none)
+    };
+    std::vector<ImageMem> freeSpans;                  // (by chunk and offset; neighbours merged)
+    struct Retired {
+        ImageMem mem;
+        u32 imageId;                                  // (kImageWhite: none)
+        u64 frame;                                    // (frameNo when retired)
+    };
+    std::vector<Retired> retired;
+    std::vector<u32> freeImages;
+    u64 frameNo = 0;                                  // (presents so far: the number of the frame being recorded)
     struct Frame {
         // its own command buffer: a frame's command memory is reused only after its fence (with one buffer for
         // both frames, the next frame's commands overwrote the previous one's while the GPU ran them: a queue fault
@@ -300,6 +315,7 @@ struct DkDevice::Impl {
     struct Target {
         DkImage image;
         u32 imageId = 0;                              // (colour: its descriptor, for sampling as a texture)
+        ImageMem mem;
         u32 width = 0, height = 0;                    // logical (the resource's)
         u32 physicalWidth = 0, physicalHeight = 0;
         bool depth = false;
@@ -315,6 +331,7 @@ struct DkDevice::Impl {
         u32 revision = 0;
         u32 width = 0, height = 0;
         bool made = false;
+        ImageMem mem;
     };
     std::unordered_map<const Resource*, Tex> textures;
     std::map<std::vector<u32>, u32> samplers;
@@ -337,7 +354,13 @@ struct DkDevice::Impl {
 
     bool Init(u32 width, u32 height, std::string& error);
     bool LoadShader(DkShader& shader, const char* path, u32& codeOffset, std::string& error);
-    bool AllocImage(DkImage& image, const DkImageLayout& layout);
+    // `mem` (when given) receives the range, for Retire; without it the image is never freed (the swap chain's).
+    bool AllocImage(DkImage& image, const DkImageLayout& layout, ImageMem* mem = nullptr);
+    void FreeSpan(const ImageMem& mem);
+    // A freed image and descriptor slot (kImageWhite: none), reused once the frames that may use them are done.
+    void Retire(const ImageMem& mem, u32 imageId);
+    void Reclaim();                                   // (after the slot's fence: the frame kFrames back is done)
+    void Forget(const Resource* r);                   // (its texture / target: OnResourceFreed)
     void MakeLayout(DkImageLayout& layout, DkImageFormat format, u32 flags, u32 width, u32 height, u32 levels);
     u32 NewImageDescriptor(const DkImage& image);
     void WriteImageDescriptor(u32 id, const DkImage& image);
@@ -596,11 +619,14 @@ void DkDevice::Impl::MakeLayout(DkImageLayout& layout, DkImageFormat format, u32
     dkImageLayoutInitialize(&layout, &lm);
 }
 
-bool DkDevice::Impl::AllocImage(DkImage& image, const DkImageLayout& layout) {
+bool DkDevice::Impl::AllocImage(DkImage& image, const DkImageLayout& layout, ImageMem* mem) {
     const u64 size = dkImageLayoutGetSize(&layout);
     const u32 align = dkImageLayoutGetAlignment(&layout);
-    u32 at = (imageChunkUsed + align - 1) & ~(align - 1);
-    if (imageChunks.empty() || at + size > dkMemBlockGetSize(imageChunks.back())) {
+    auto aligned = [align](u32 offset) { return u64(offset + align - 1) & ~u64(align - 1); };
+    size_t i = 0;                                     // the first free span it fits in
+    while (i < freeSpans.size() && aligned(freeSpans[i].offset) + size > u64(freeSpans[i].offset) + freeSpans[i].size)
+        ++i;
+    if (i == freeSpans.size()) {                      // none: a new chunk, the last span
         DkMemBlockMaker mm;
         const u32 bytes = u32(std::max<u64>(kImageChunk, (size + DK_MEMBLOCK_ALIGNMENT - 1) & ~u64(DK_MEMBLOCK_ALIGNMENT - 1)));
         dkMemBlockMakerDefaults(&mm, device, bytes);
@@ -608,13 +634,69 @@ bool DkDevice::Impl::AllocImage(DkImage& image, const DkImageLayout& layout) {
         DkMemBlock m = dkMemBlockCreate(&mm);
         if (!m) return false;
         imageChunks.push_back(m);
-        at = 0;
+        freeSpans.push_back({u32(imageChunks.size() - 1), 0, bytes});
     }
-    dkImageInitialize(&image, &layout, imageChunks.back(), at);
-    imageChunkUsed = u32(at + size);
+    const ImageMem span = freeSpans[i];
+    const u32 at = u32(aligned(span.offset)), end = span.offset + span.size;
+    freeSpans.erase(freeSpans.begin() + i);           // (what is left of it: the tail, then the alignment's gap)
+    if (at + size < end) freeSpans.insert(freeSpans.begin() + i, {span.chunk, u32(at + size), u32(end - at - size)});
+    if (at > span.offset) freeSpans.insert(freeSpans.begin() + i, {span.chunk, span.offset, at - span.offset});
+    dkImageInitialize(&image, &layout, imageChunks[span.chunk], at);
     imageBytes += size;
+    if (mem) *mem = {span.chunk, at, u32(size)};
     return true;
 }
+
+void DkDevice::Impl::FreeSpan(const ImageMem& mem) {
+    if (!mem.size) return;
+    auto it = std::lower_bound(freeSpans.begin(), freeSpans.end(), mem, [](const ImageMem& a, const ImageMem& b) {
+        return a.chunk != b.chunk ? a.chunk < b.chunk : a.offset < b.offset;
+    });
+    it = freeSpans.insert(it, mem);
+    if (it + 1 != freeSpans.end() && (it + 1)->chunk == it->chunk && it->offset + it->size == (it + 1)->offset) {
+        it->size += (it + 1)->size;                   // (the next span joined)
+        freeSpans.erase(it + 1);
+    }
+    if (it != freeSpans.begin() && (it - 1)->chunk == it->chunk && (it - 1)->offset + (it - 1)->size == it->offset) {
+        (it - 1)->size += it->size;                   // (joined to the previous span)
+        freeSpans.erase(it);
+    }
+    imageBytes -= mem.size;
+}
+
+void DkDevice::Impl::Retire(const ImageMem& mem, u32 imageId) {
+    if (mem.size || imageId != kImageWhite) retired.push_back({mem, imageId, frameNo});
+}
+
+void DkDevice::Impl::Reclaim() {
+    // (Begin waited for this slot's fence: every frame up to frameNo - kFrames is done, the one retiring it included;
+    // no later frame uses the image - its resource was gone)
+    size_t kept = 0;
+    for (const Retired& r : retired) {
+        if (r.frame + kFrames > frameNo) {
+            retired[kept++] = r;
+            continue;
+        }
+        FreeSpan(r.mem);
+        if (r.imageId != kImageWhite) freeImages.push_back(r.imageId);
+    }
+    retired.resize(kept);
+}
+
+void DkDevice::Impl::Forget(const Resource* r) {
+    if (auto it = textures.find(r); it != textures.end()) {
+        Retire(it->second.mem, it->second.made ? it->second.imageId : kImageWhite);
+        textures.erase(it);
+    }
+    if (auto it = targets.find(r); it != targets.end()) {
+        // (bound: forgotten - a new target's node may get the same address)
+        if (boundColor == &it->second.image || boundDepth == &it->second.image) boundColor = boundDepth = nullptr;
+        Retire(it->second.mem, it->second.depth ? kImageWhite : it->second.imageId);
+        targets.erase(it);
+    }
+}
+
+void DkDevice::OnResourceFreed(Resource* r) { impl_->Forget(r); }
 
 void DkDevice::Impl::WriteImageDescriptor(u32 id, const DkImage& image) {
     DkImageView view;
@@ -624,11 +706,13 @@ void DkDevice::Impl::WriteImageDescriptor(u32 id, const DkImage& image) {
 }
 
 u32 DkDevice::Impl::NewImageDescriptor(const DkImage& image) {
-    if (nextImage >= kMaxImages) {
+    if (freeImages.empty() && nextImage >= kMaxImages) {
         NotPorted("DkDevice: more image descriptors than kMaxImages (white)");
         return kImageWhite;
     }
-    const u32 id = nextImage++;
+    u32 id = 0;
+    if (!freeImages.empty()) id = freeImages.back(), freeImages.pop_back();
+    else id = nextImage++;
     WriteImageDescriptor(id, image);
     return id;
 }
@@ -674,6 +758,7 @@ void DkDevice::Impl::Begin() {
         waitTicks += armGetSystemTick() - t;
         ReadFrameTime(slot);
     }
+    Reclaim();
     cmd = f.cmd;
     f.submitted = false;
     f.ringUsed = 0;
@@ -756,13 +841,13 @@ bool DkDevice::Impl::MakeTarget(const Resource* key, bool depth, Target& t) {
     if (depth) {
         MakeLayout(layout, DkImageFormat_Z24S8, DkImageFlags_UsageRender | DkImageFlags_HwCompression,
                    t.physicalWidth, t.physicalHeight, 1);
-        return AllocImage(t.image, layout);
+        return AllocImage(t.image, layout, &t.mem);
     }
     // (compressed: less bandwidth for the GPU, the levels' limit after the CPU; nothing copies a target out with the
     // copy engine - the screenshots copy the swap chain image)
     MakeLayout(layout, DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender | DkImageFlags_HwCompression,
                t.physicalWidth, t.physicalHeight, 1);
-    if (!AllocImage(t.image, layout)) return false;
+    if (!AllocImage(t.image, layout, &t.mem)) return false;
     t.imageId = NewImageDescriptor(t.image);
     return true;
 }
@@ -803,9 +888,10 @@ void DkDevice::Impl::ApplyScale(double sx, double sy) {
             DrawQuad(q, blitFs, old.imageId, kSamplerLinearClamp);
             FlushAndWait();                           // (the old image's descriptor is rewritten next)
             WriteImageDescriptor(keepId, t.image);
+            freeImages.push_back(t.imageId);          // (the new descriptor MakeTarget took is not needed: never used)
             t.imageId = keepId;
-            --nextImage;                              // (the new descriptor MakeTarget took is not needed)
         }
+        Retire(old.mem, kImageWhite);                 // (the old image; a colour target's slot stays its own)
         old = t;
     }
     boundColor = boundDepth = nullptr;
@@ -896,7 +982,9 @@ bool DkDevice::Impl::UploadLevels(Tex& tex, const DecodedTexture& dt) {
     }
     DkImageLayout layout;
     MakeLayout(layout, fmt, 0, dt.width, dt.height, std::max(levels, 1u));
-    if (!AllocImage(tex.image, layout)) return false;
+    Retire(tex.mem, kImageWhite);                     // (an image it had: replaced)
+    tex.mem = {};
+    if (!AllocImage(tex.image, layout, &tex.mem)) return false;
     tex.width = dt.width, tex.height = dt.height;
     for (u32 i = 0, w = dt.width, h = dt.height; i < std::max(levels, 1u); ++i) {
         const std::vector<u8>& src = dt.levels[i];
@@ -923,7 +1011,7 @@ bool DkDevice::Impl::UploadLevels(Tex& tex, const DecodedTexture& dt) {
 }
 
 u32 DkDevice::Impl::Texture(Resource* r) {
-    if (!r) return kImageWhite;
+    if (!r || r->freed) return kImageWhite;           // (a released texture still bound: nothing to draw from)
     if (r->rendered) {                                // a render target's texture: its target
         Target* t = ColorTarget(r);
         return t ? t->imageId : kImageWhite;
@@ -958,7 +1046,9 @@ u32 DkDevice::Impl::Yuy2Texture(Resource& r) {
     if (!tex.made || tex.width != w || tex.height != h) {
         DkImageLayout layout;
         MakeLayout(layout, DkImageFormat_RGBA8_Unorm, 0, w, h, 1);
-        if (!AllocImage(tex.image, layout)) return kImageWhite;
+        Retire(tex.mem, kImageWhite);                 // (the last movie's size: replaced)
+        tex.mem = {};
+        if (!AllocImage(tex.image, layout, &tex.mem)) return kImageWhite;
         tex.width = w, tex.height = h;
         if (!tex.made) tex.imageId = NewImageDescriptor(tex.image);
         else WriteImageDescriptor(tex.imageId, tex.image);
@@ -1124,8 +1214,12 @@ void DkDevice::Present() {
     d.SetViewport(0, 0, f32(d.windowWidth), f32(d.windowHeight), 0, 1, d.windowWidth, d.windowHeight);
     dkCmdBufClearColorFloat(d.cmd, 0, DkColorMask_RGBA, 0, 0, 0, 1);
     const double fit = std::min(double(d.windowWidth) / bb->physicalWidth, double(d.windowHeight) / bb->physicalHeight);
-    const u32 w = std::max(u32(std::lround(bb->physicalWidth * fit)), 1u);
-    const u32 h = std::max(u32(std::lround(bb->physicalHeight * fit)), 1u);
+    // (within a pixel of the window on an axis: the window's size, as SetRenderScale's snap - docked 16:9, 1708 x 960
+    // fits to 1920 x 1079, which would leave a black row)
+    u32 w = std::max(u32(std::lround(bb->physicalWidth * fit)), 1u);
+    u32 h = std::max(u32(std::lround(bb->physicalHeight * fit)), 1u);
+    if (d.windowWidth - w <= 1) w = d.windowWidth;
+    if (d.windowHeight - h <= 1) h = d.windowHeight;
     d.SetViewport(f32((d.windowWidth - w) / 2), f32((d.windowHeight - h) / 2), f32(w), f32(h), 0, 1, d.windowWidth,
                   d.windowHeight);
     QuadCB q{};
@@ -1143,6 +1237,7 @@ void DkDevice::Present() {
     d.recording = false;
     d.boundColor = d.boundDepth = nullptr;
     d.slot = (d.slot + 1) % kFrames;
+    ++d.frameNo;
 }
 
 void DkDevice::Impl::DrawOverlay() {

@@ -15,6 +15,7 @@
 #               deletes it
 #   --autotest-arg S  the same script as a launch argument (autotest=S) instead: no FTP needed (FTP is down while
 #               the app waits in its dev loop), but sphaira cuts launch arguments at about 250 characters
+#   --aspect A  the canvas's aspect for this run (aspect=A: 16:9 or 4:3), over config.ini's
 #   --last      no dev loop in this run: it ends in the menu (the Switch handed back)
 #   --diag      the renderer's bring-up checks (DkDevice::SetDiagnostics)
 set -euo pipefail
@@ -29,12 +30,14 @@ AUTOTEST=""
 AUTOTEST_ARG=""
 LAST=""
 DIAG=""
+ASPECT=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ftp) FTP=1 ;;
         --wait) WAIT="$2"; shift ;;
         --autotest) AUTOTEST="$2"; shift ;;
         --autotest-arg) AUTOTEST_ARG="autotest=$2"; shift ;;
+        --aspect) ASPECT="aspect=$2"; shift ;;
         --last) LAST="nodevloop" ;;
         --diag) DIAG="diag" ;;
         *) IP="$1" ;;
@@ -43,7 +46,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 ARGS=()
-extra="$(echo "$LAST $DIAG $AUTOTEST_ARG" | xargs)"
+extra="$(echo "$LAST $DIAG $ASPECT $AUTOTEST_ARG" | xargs)"
 [[ -n "$extra" ]] && ARGS=(--args "$extra")
 
 [[ -f "$NRO" ]] || { echo "$NRO missing: run tools/build.sh first" >&2; exit 1; }

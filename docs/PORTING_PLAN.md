@@ -344,31 +344,93 @@ Done when: 60 fps (16.6 ms) on the heaviest levels found in M2, handheld and doc
 ### M6: widescreen
 
 Upstream already implements it (`--aspect 16:9`): canvas width = round(480 x aspect), Hor+ FOV, HUD anchored to
-the edges, movies and 4:3 art pillarboxed. On the Switch:
-
-1. `config.ini` `aspect = 16:9 | 4:3` (default 16:9), also in the settings menu (restart needed: the canvas size
-   is fixed before `App::Init`).
-2. Swap blit: 16:9 fills 1280x720 / 1920x1080 with no bars; 4:3 is centred with black bars.
-3. Check every level for visible world edges (upstream warns about them) and list them in the README.
+the edges, movies and 4:3 art pillarboxed (`base/src/engine/ni/ScreenCanvas.h`). The Switch side still fixes the
+canvas at 640 (`app/nx/NxMain.cpp`, `ni::ScreenCanvas::width = 640`) and has no `config.ini` reader yet.
 
 Done when: all worlds checked at 16:9, HUD and menus correct, 4:3 output unchanged.
 
-Carried over from M5 (open, 2026-12-01):
+State (2026-12-01): **widescreen done handheld; the docked run and the front end's menus are left** (B 7, C 12;
+13 and the PC half of 15 need the PC build, which this machine does not have). Measured with nobody at the Switch:
 
-4. Docked on the Switch: the code is in (M5: the 1920 x 1080 swap chain on the operation-mode change, render scale
-   auto 2x) but was never run docked. Check the handheld / docked switch both ways while playing, then a full
-   autotest `bench` tour docked: 60 fps with no missed frame, GPU time against the 16.6 ms budget (at 16:9 the canvas
-   is 854 x 480, so 2x is 1708 x 960), overlay readable. With the dock, tools/deploy.sh needs nobody at the Switch
-   as before (the dev loop).
-5. The image compared with the PC build: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only
-   by eye in four screenshots (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Screenshots of one level per
-   world against the PC build at the same spots.
-6. Heap: every full M5 tour ends at 553-555 MB (155 MB after App::Init), M4's 30-minute soak at 633 MB. Find what
-   holds it (a leak, or caches the original keeps too) before the memory gets short: a long soak logging
-   mallinfo per level load.
-7. Long frames left at transitions: a level load, a respawn and the first frame after a skipped movie take
-   0.2-0.7 s (App::Frame then catches up with up to 5 steps). Compare with the PC build; if they are the SD card's
-   reads, a read-ahead (M2 item 1).
+- 16:9 in the code (A 1-6): `src/nx/NxConfig.h` reads / writes `config.ini` (`aspect`, default 16:9; the launch
+  argument `aspect=` wins, `tools/deploy.sh --aspect`); NxMain sizes the canvas from it as GameMain does (854 x 480;
+  nothing else of `--aspect` runs before App::Init). The auto render scale already snapped handheld 16:9 to
+  1280 x 720 (1280 / 854 across, 1.5 down: one target pixel per screen pixel); `DkDevice::Present` now snaps its fit
+  the same way, so docked 2x (1708 x 960) fills 1920 x 1080 instead of leaving a black bottom row. 4:3 keeps its
+  pillarbox. The trainer's Dev page has "Aspect (on restart)", saved to `config.ini`. The overlay keeps its own
+  1280 x 720 space.
+- World edges, HUD (B 8, 9): autotest `tour` (NxAutotest.h) warps to all 22 level codes, standing still, two
+  screenshots each (`shots/w<width>_code<NN>[b].tga`). At 16:9 every level fills the screen, the HUD groups sit at the
+  edges, the level intro movie is pillarboxed; no world edge shows at any level's start. (Each warp's first shot
+  caught the health cheat's blue flash, in M5's build too: the tour's cheats now stop 2 s before it.)
+- 4:3 unchanged (B 10): the same tour at 4:3 with this build and with the M5 build (HEAD plus only the tour command):
+  8 of 44 shot pairs are identical to the pixel; 35 differ in at most 3% of the pixels (1% but for 1-6's animated
+  turret view: the game runs on the real clock, so animations are a few frames apart), one by a movie frame.
+- Performance at 16:9 handheld (B 11): the `bench` tour as M5: 60 fps in every level; GPU peak 9.0 ms (7.0 at 4:3);
+  CPU 3.2-7.0 ms per frame. The missed frames left are 2-1's (30, the same in M5's bench) and one 0.54 s frame in 1-6.
+- Heap (C 14): a port leak, now fixed. The game releases its textures and buffers when a level unloads, but
+  XD3DDevice::Release only counted down (the CPU copy of every buffer and texture stayed), a surface never gave back
+  its texture's reference, and DkDevice never reused image memory or descriptor slots. `patches/0002-xd3d-release-
+  frees.patch`: the last Release frees the copy (unless the buffer is still bound: the renderer reads indexData
+  directly), releases a surface's texture and tells the backend (OnResourceFreed); DkDevice retires the image and
+  its descriptor slot and reuses them two frames later (a free list of spans per 64 MB chunk). The heap before each
+  warp of the bench tour: 154 MB after App::Init, then 246-276 MB from the third level on (M5: up to 553 MB; the 4:3
+  tour without the fix: 468 MB). Render-target textures and depth surfaces are still never released (a few per
+  level).
+- Long frames (C 15, the Switch half): each frame over 16 ms now logs the game's file reads in it. A level load is
+  630-660 ms of CPU, of which 45-72 ms is reading 2-3.6 MB from the SD card: not the card (a read-ahead would save
+  under 10%); the time is the game building the level. The PC comparison is open.
+- Found on the way: the PAL build waits on its language menu, so every script starts with `press:60:A` (without it a
+  tour sits on that screen and the warps are ignored).
+
+Tasks (2026-12-01), in order. 1 -> 2 -> 3/4 -> 7-11; 5-6 any time after 1; 12-15 (carried over from M5) do not
+depend on the widescreen work, but 12 goes after 3 so the docked tour is run once, at 16:9.
+
+A. 16:9 in the code:
+
+1. `config.ini` reader (`key = value`): `aspect = 16:9 | 4:3`, default 16:9. Also an `aspect=` launch argument, so
+   autotest runs choose it without FTP.
+2. Canvas from the aspect: width = round(480 x aspect) rounded to even (854), as `base/app/game/GameMain.cpp`, and
+   `device.SetCanvasSize(width, 480)`. Check GameMain for anything else `--aspect` sets up before `App::Init`.
+3. Auto render scale at 854 wide: handheld 1.5x is 1281 pixels (one over 1280), docked 2x is 1708 x 960 stretched
+   to 1080. Choose the rounding (crop one pixel, or scale 1280 / 854) so there is neither a 1-pixel bar nor a blur.
+4. Swap blit (`DkDevice::Present`, which already fits any shape centred): 16:9 fills 1280 x 720 / 1920 x 1080 with
+   no bars; 4:3 keeps its M5 pillarbox.
+5. Aspect in the trainer menu (4:3 / 16:9), saved to `config.ini`; restart needed (the canvas size is fixed before
+   `App::Init`).
+6. The trainer and perf overlay keep their 1280 x 720 layout whatever the canvas.
+
+B. Checked on the Switch:
+
+7. Front end at 16:9: splashes and movies pillarboxed, main menu, the pause menu's dimmer (`PauseMenu.cpp`), memory
+   cards, extras, breakdown screens.
+8. HUD in the levels at the edges: health, ammo, lives, charge, the head camera (`Hud.cpp`).
+9. World edges: an autotest script warps to all 22 level codes at 16:9 and saves screenshots to `shots/`; the
+   visible edges (upstream warns about them) are listed in the README.
+10. 4:3 unchanged: the same tour at 4:3 against the M5 screenshots, identical pixels.
+11. Performance at 16:9 handheld: `bench` tour (a third more pixels; the GPU peak was 7.0 ms), 60 fps with no
+    missed frame.
+
+C. Carried over from M5 (open, 2026-12-01):
+
+12. Docked on the Switch: the code is in (M5: the 1920 x 1080 swap chain on the operation-mode change, render scale
+    auto 2x) but was never run docked. Check the handheld / docked switch both ways while playing, then a full
+    autotest `bench` tour docked: 60 fps with no missed frame, GPU time against the 16.6 ms budget (at 16:9 the canvas
+    is 854 x 480, so 2x is 1708 x 960), overlay readable. With the dock, tools/deploy.sh needs nobody at the Switch
+    as before (the dev loop).
+13. The image compared with the PC build: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only
+    by eye in four screenshots (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Screenshots of one level per
+    world against the PC build at the same spots.
+14. Heap: every full M5 tour ends at 553-555 MB (155 MB after App::Init), M4's 30-minute soak at 633 MB. Find what
+    holds it (a leak, or caches the original keeps too) before the memory gets short: a long soak logging
+    mallinfo per level load.
+15. Long frames left at transitions: a level load, a respawn and the first frame after a skipped movie take
+    0.2-0.7 s (App::Frame then catches up with up to 5 steps). Compare with the PC build; if they are the SD card's
+    reads, a read-ahead (M2 item 1).
+
+D. Close:
+
+16. README (the worlds' visible edges, the `config.ini` keys) and this section's state updated; commit.
 
 ### 4.1 Tools
 

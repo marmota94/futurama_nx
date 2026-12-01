@@ -18,6 +18,10 @@
 //                                   first..last (default 0..21) in turn for <frames> frames each: the warp, its
 //                                   intro movie skipped, then walking and attacking with health refilled; each
 //                                   level profiled from 1200 frames after its warp
+//   tour <frame> <frames> [<first> <last>]   the screenshot tour (M6's edges): the same warps and movie skips as bench
+//                                   (<frames> at least 600), standing still: shots/w<W>_code<NN>.tga (W: the canvas
+//                                   width) 180 frames before the level's end, then the right stick turns the camera
+//                                   and shots/w<W>_code<NN>b.tga 60 frames before it; the quit is the script's own
 // Lines starting with # are comments.
 //
 // The same script can come as a program argument (tools/deploy.sh --autotest, sent with the build: no file copy
@@ -60,6 +64,11 @@ private:
     bool active_ = false, quit_ = false;
     u32 quitFrame_ = 0, shotEvery_ = 0, recordSeconds_ = 0;
     std::vector<u32> shots_;
+    struct NamedShot {
+        u32 frame;
+        std::string name;
+    };
+    std::vector<NamedShot> named_;                    // (the tour's, under shots/)
     std::vector<Press> presses_;
     struct RawPress {
         u32 frame, frames;
@@ -68,6 +77,7 @@ private:
     std::vector<RawPress> raw_;
     std::vector<Action> actions_;
     void Bench(u32 start, u32 frames, u32 first, u32 last);
+    void Tour(u32 start, u32 frames, u32 first, u32 last);
 };
 
 }  // namespace fut::nx

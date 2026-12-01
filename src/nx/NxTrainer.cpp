@@ -9,6 +9,7 @@
 #include "game/object/Character.h"
 #include "nx/DkDevice.h"
 #include "nx/NxAudio.h"
+#include "nx/NxConfig.h"
 #include "nx/NxGamepads.h"
 #include "nx/NxLauncher.h"
 #include "nx/NxLog.h"
@@ -28,11 +29,12 @@ namespace {
 enum Page { kCheats, kLevels, kDev, kPages };
 const char* const kPageNames[kPages] = {"Cheats", "Levels", "Dev"};
 enum Cheat { kHealth, kAmmo, kLives, kCharge, kInvulnerable, kExtras, kSkipIntermissions };
-enum Dev { kPerf, kPause, kSpeed, kWireframe, kScale, kSkipMovie, kScreenshot };
+enum Dev { kPerf, kPause, kSpeed, kWireframe, kScale, kAspect, kSkipMovie, kScreenshot };
 const double kSpeeds[] = {1.0, 0.5, 0.25};
 const char* const kSpeedNames[] = {"1", "1/2", "1/4"};
 const double kScales[] = {0.0, 1.0, 1.5, 2.0};
 const char* const kScaleNames[] = {"auto", "1x", "1.5x", "2x"};
+const char* const kAspects[] = {"16:9", "4:3"};
 
 constexpr u32 kLevelTextTable = 0x002D615C;           // (game/app/CheatCodes.cpp: the level codes' carry texts)
 constexpr u32 kLevelCodes = 22;
@@ -60,6 +62,9 @@ Trainer::Trainer(game::app::App& app, DkDevice& device) : app_(app), device_(dev
         }
         levels_.push_back(name);
     }
+    Config config;
+    config.Load();
+    aspect_ = config.Get("aspect", kDefaultAspect);
 }
 
 void Trainer::Message(const std::string& text) {
@@ -82,8 +87,8 @@ std::vector<Trainer::Item> Trainer::Items(int page) const {
     }
     default:
         return {{"Perf overlay", kPerf},   {"Pause (ZR: one frame)", kPause}, {"Speed", kSpeed},
-                {"Wireframe", kWireframe}, {"Render scale", kScale},           {"Skip movie", kSkipMovie},
-                {"Screenshot", kScreenshot}};
+                {"Wireframe", kWireframe}, {"Render scale", kScale},           {"Aspect (on restart)", kAspect},
+                {"Skip movie", kSkipMovie}, {"Screenshot", kScreenshot}};
     }
 }
 
@@ -107,6 +112,7 @@ std::string Trainer::Value(int page, int action) const {
         case kSpeed: return kSpeedNames[speed_];
         case kWireframe: return onOff(device_.Wireframe());
         case kScale: return kScaleNames[scale_];
+        case kAspect: return aspect_;
         default: return "";
         }
     }
@@ -140,6 +146,16 @@ void Trainer::Activate(int page, int action, int delta) {
         device_.SetRenderScale(kScales[scale_]);
         Message("Render scale " + std::string(kScaleNames[scale_]));
         break;
+    case kAspect: {                                   // (config.ini's: the canvas is sized once, before App::Init)
+        const std::string next = aspect_ == kAspects[0] ? kAspects[1] : kAspects[0];
+        Config config;
+        config.Load();
+        config.Set("aspect", next);
+        if (!config.Save()) return Message("Not saved: config.ini could not be written");
+        aspect_ = next;
+        Message("Aspect " + aspect_ + ": restart to apply");
+        break;
+    }
     case kSkipMovie:
         if (delta) return;
         if (!app_.IsMoviePlaying()) return Message("No movie playing");
@@ -244,7 +260,7 @@ void Trainer::DrawMenu() {
     }
     // the items (scrolled to keep the selection visible)
     const std::vector<Item> items = Items(page_);
-    const int visible = page_ == kDev ? 7 : 13;
+    const int visible = page_ == kDev ? 8 : 13;
     int& sel = selection_[page_];
     int& top = scroll_[page_];
     if (sel < top) top = sel;
@@ -261,9 +277,9 @@ void Trainer::DrawMenu() {
     // the Dev page: the log's last lines
     if (page_ == kDev) {
         const std::vector<std::string> tail = LogTail();
-        f32 ly = y0 + 330;
+        f32 ly = y0 + 360;
         device_.OverlayText(x0 + 20, ly, 1, kDim, "log");
-        for (size_t i = tail.size() > 10 ? tail.size() - 10 : 0; i < tail.size(); ++i) {
+        for (size_t i = tail.size() > 8 ? tail.size() - 8 : 0; i < tail.size(); ++i) {
             ly += 16;
             device_.OverlayText(x0 + 20, ly, 1, kText, tail[i].substr(0, 95));
         }

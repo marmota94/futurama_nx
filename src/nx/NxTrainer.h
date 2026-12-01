@@ -6,8 +6,8 @@
 // combos call, so no game state is poked and no game logic changes.
 //   Cheats   health, ammo, lives, charge, invulnerability, the extras' unlock-all, skip intermissions
 //   Levels   the 22 level codes (a warp: from the front end or a level; not while a movie plays)
-//   Dev      perf overlay, pause (ZR steps one frame), speed 1 / 1/2 / 1/4, wireframe, render scale, skip movie,
-//            screenshot, the log's last lines
+//   Dev      perf overlay, pause (ZR steps one frame), speed 1 / 1/2 / 1/4, wireframe, render scale, aspect 16:9 /
+//            4:3 (saved to config.ini: NxConfig.h; the next start's), skip movie, screenshot, the log's last lines
 // The perf overlay (top-left corner, also with the menu closed): fps, frame / game / GPU ms, draws per frame, memory.
 #pragma once
 
@@ -64,6 +64,7 @@ private:
     int page_ = 0, selection_[3] = {}, scroll_[3] = {};
     bool perf_ = false, paused_ = false;
     int speed_ = 0, scale_ = 0;
+    std::string aspect_;                              // (config.ini's aspect: what the next start uses)
     std::string message_;
     double messageUntil_ = 0;
     std::vector<std::string> levels_;                 // the level codes' level names ("1-1" ...)

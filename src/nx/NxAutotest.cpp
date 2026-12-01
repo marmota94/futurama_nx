@@ -1,6 +1,7 @@
 // Scripted runs; see NxAutotest.h.
 #include "nx/NxAutotest.h"
 
+#include "engine/ni/ScreenCanvas.h"
 #include "nx/NxLauncher.h"
 #include "nx/NxLog.h"
 
@@ -50,6 +51,9 @@ void Autotest::LoadText(const std::string& script) {
         } else if (unsigned first = 0, last = 21; !std::strcmp(cmd, "bench") &&
                    std::sscanf(line, "%*s %u %u %u %u", &a, &c, &first, &last) >= 2) {
             Bench(a, c, first, last);
+        } else if (unsigned first = 0, last = 21; !std::strcmp(cmd, "tour") &&
+                   std::sscanf(line, "%*s %u %u %u %u", &a, &c, &first, &last) >= 2) {
+            Tour(a, c, first, last);
         } else if (!std::strcmp(cmd, "skipmovie") && std::sscanf(line, "%*s %u", &a) == 1) {
             actions_.push_back({a, cmd, 0});
         } else if (!std::strcmp(cmd, "quit") && std::sscanf(line, "%*s %u", &a) == 1) {
@@ -105,6 +109,7 @@ input::GamepadState Autotest::Input(u32 frame) const {
         s.buttons |= p.state.buttons;
         for (u32 i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], p.state.analog[i]);
         if (p.state.thumbLX || p.state.thumbLY) s.thumbLX = p.state.thumbLX, s.thumbLY = p.state.thumbLY;
+        if (p.state.thumbRX || p.state.thumbRY) s.thumbRX = p.state.thumbRX, s.thumbRY = p.state.thumbRY;
     }
     return s;
 }
@@ -139,6 +144,28 @@ void Autotest::Bench(u32 start, u32 frames, u32 first, u32 last) {
     if (!quit_ || quitFrame_ < end) quit_ = true, quitFrame_ = end;
 }
 
+void Autotest::Tour(u32 start, u32 frames, u32 first, u32 last) {
+    frames = std::max(frames, 600u);
+    for (u32 code = first; code <= last && code < 22; ++code) {
+        const u32 t = start + (code - first) * frames, shot = t + frames - 180;
+        actions_.push_back({t - 30, "skipmovie", 0});   // (a warp is refused while a movie plays)
+        actions_.push_back({t, "warp", f32(code)});
+        // the level's intro movie, whenever the load ends; none after the first shot
+        for (u32 at = t + 300; at + 30 < shot; at += 120) actions_.push_back({at, "skipmovie", 0});
+        // (health kept up; none in the last 2 s before the shot: the cheat's flash tints the picture)
+        for (u32 at = t + 400; at + 120 < shot; at += 300) actions_.push_back({at, "cheat", 0});
+        char name[32];
+        std::snprintf(name, sizeof name, "code%02u.tga", code);
+        named_.push_back({shot, name});
+        // the camera turned right with the right stick for a second, then the second shot
+        Press p{shot + 30, 60, {}};
+        p.state.thumbRX = 32767;
+        presses_.push_back(p);
+        std::snprintf(name, sizeof name, "code%02ub.tga", code);
+        named_.push_back({t + frames - 60, name});
+    }
+}
+
 std::vector<Autotest::Action> Autotest::Actions(u32 frame) const {
     std::vector<Action> due;
     for (const Action& a : actions_)
@@ -155,6 +182,9 @@ u64 Autotest::RawInput(u32 frame) const {
 
 std::string Autotest::Screenshot(u32 frame) const {
     if (!active_) return {};
+    for (const NamedShot& s : named_)
+        if (s.frame == frame)   // (the canvas width in the name: the 16:9 and 4:3 tours kept side by side)
+            return std::string(kHomeDir) + "/shots/w" + std::to_string(ni::ScreenCanvas::width) + "_" + s.name;
     const bool due = std::find(shots_.begin(), shots_.end(), frame) != shots_.end() ||
                      (shotEvery_ && frame && frame % shotEvery_ == 0);
     if (!due) return {};
