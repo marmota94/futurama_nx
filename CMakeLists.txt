@@ -188,6 +188,31 @@ foreach(shader fixedfunction.vert fixedfunction.frag simple.frag quad.vert clear
     nx_add_shader_program(shader_${name} "${inlined}" ${stage} OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.dksh")
     dkp_install_assets(futurama_nx_romfs DESTINATION shaders TARGETS shader_${name})
 endforeach()
+# The draws' fragment programs' variants (DkDevice::Draw's choice), each <name>.frag.dksh from <source>.frag with
+# defines: _early with EARLY_Z (no alpha test: its discard makes the GPU shade every fragment before the depth test;
+# the depth test before the shader), simple_<m> with MODE=<m> (one stage setup, no specular, fog or YUV:
+# shaders/simple.frag). Each entry: name:source:defines.
+set(variants fixedfunction_early:fixedfunction:EARLY_Z simple_early:simple:EARLY_Z)
+foreach(mode 0 5 10 13 16 26)                         # (DkDevice.cpp kSimpleModes)
+    list(APPEND variants simple_${mode}:simple:MODE=${mode} simple_${mode}_early:simple:MODE=${mode},EARLY_Z)
+endforeach()
+foreach(variant IN LISTS variants)
+    string(REPLACE ":" ";" parts "${variant}")
+    list(GET parts 0 name)
+    list(GET parts 1 base)
+    list(GET parts 2 defines)
+    set(inlined "${CMAKE_CURRENT_BINARY_DIR}/shaders/${name}.frag")
+    add_custom_command(
+        OUTPUT "${inlined}"
+        COMMAND "${CMAKE_COMMAND}" -DIN=${CMAKE_SOURCE_DIR}/shaders/${base}.frag
+                -DINC=${CMAKE_SOURCE_DIR}/shaders/draw.glsl -DOUT=${inlined} -DDEFINES=${defines}
+                -P ${CMAKE_SOURCE_DIR}/shaders/inline.cmake
+        DEPENDS shaders/${base}.frag shaders/draw.glsl shaders/inline.cmake
+        VERBATIM
+    )
+    nx_add_shader_program(shader_${name}_frag "${inlined}" frag OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/${name}.frag.dksh")
+    dkp_install_assets(futurama_nx_romfs DESTINATION shaders TARGETS shader_${name}_frag)
+endforeach()
 
 add_executable(futurama_nx
     app/nx/NxMain.cpp

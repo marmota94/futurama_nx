@@ -44,6 +44,12 @@ public:
     // Bring-up checks: the first frames' draws logged (format, primitive, state, first vertex), and every upload,
     // clear and draw submitted and waited for, so the first one after which the GPU queue faults is logged (slow).
     void SetDiagnostics(bool on);
+    // The next frame profiled on the GPU: every clear, draw and the presentation serialized (a full barrier before
+    // each), each followed by a timestamp and the fragment shader invocation count, then the frame waited for and
+    // every operation's GPU time and fragments logged, with totals by kind (where a frame's GPU time goes; the
+    // barriers add a few microseconds per operation, so the sum is above the frame's normal time).
+    void RequestGpuProfile();
+    void SetExperiment(int mode);                     // (GPU cost experiments: 0 none, 1 every draw's shader clear.frag)
     // Waits for the GPU (before quitting).
     void WaitIdle();
 

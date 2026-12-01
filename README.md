@@ -6,8 +6,9 @@ decompilation of the original Xbox game (CC0).
 
 Status: **M6 done**. The game boots on the Switch and every level loads and plays, handheld (1280 x 720) and docked
 (1920 x 1080), at 16:9 (854 x 480, Hor+, the HUD at the screen's edges) or 4:3, drawn by the deko3d backend, with
-sound through audout (music, SFX, speech, movie audio). At stock clocks (CPU 1020 MHz) 18 of 21 levels hold 60 fps
-docked and 17 handheld; level 1-6 drops to 52 fps docked and 30 fps handheld (open, see the plan's M6 state). The
+sound through audout (music, SFX, speech, movie audio). At stock clocks (CPU 1020 MHz) every level holds 60 fps
+handheld once loaded (GPU 4-9 ms per frame, 1-6's peak 11.9 ms); the frames left over budget are the level loads'
+transitions (open, see the plan's M6 state). The
 trainer overlay (hold - and press R) has cheats, level select, the aspect and the perf overlay. See
 [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md). Install with the
 [web installer](https://marmota94.github.io/futurama_nx_installer/) (see [Install](#install)).

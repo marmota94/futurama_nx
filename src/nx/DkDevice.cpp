@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdarg>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -30,6 +31,16 @@ namespace {
 void NotPorted(const char* what) {
     static std::set<std::string> seen;
     if (seen.insert(what).second) Log("NOT PORTED reached: %s", what);
+}
+
+std::string Format(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+std::string Format(const char* fmt, ...) {
+    char buffer[512];
+    std::va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buffer, sizeof buffer, fmt, args);
+    va_end(args);
+    return buffer;
 }
 
 struct LightCB {
@@ -61,6 +72,8 @@ void Color(u32 argb, f32 out[4]) {
 // TEXTURE or their MODULATE (args unmodified; at stage 0 CURRENT is the diffuse). Returns the colour's source times
 // 4 plus the alpha's (0 diffuse, 1 texture, 2 both), or -1: the general program. Colour source 3: stage 0 SELECTARG1
 // TEXTURE (colour and alpha), stage 1 ADD of TEXTURE and CURRENT with SELECTARG2 CURRENT's alpha, stage 2 DISABLE.
+// Plus 16: stage 0 as above, then stage 1 MODULATE of its TEXTURE and CURRENT (colour and alpha) into CURRENT, stage
+// 2 DISABLE.
 int SimpleSetup(const DrawCB& cb) {
     if (cb.stageMisc[0][0] != 1) return -1;
     const s32 *c1 = cb.colorOp[1], *a1 = cb.alphaOp[1];
@@ -69,7 +82,17 @@ int SimpleSetup(const DrawCB& cb) {
         a1[0] == 3 && (a1[2] & ~0x20) == 1 && cb.stageMisc[1][0] == 1 && cb.stageMisc[1][1] == 1 &&
         cb.colorOp[2][0] == 1)
         return 3 * 4 + 1;
-    if (cb.colorOp[1][0] != 1) return -1;
+    int stage1 = 0;
+    if (cb.colorOp[1][0] != 1) {
+        auto modulate = [](const s32* op, s32 ignore) {
+            const s32 x = op[1] & ~ignore, y = op[2] & ~ignore;
+            return op[0] == 4 && ((x == 2 && y == 1) || (x == 1 && y == 2));
+        };
+        if (!modulate(c1, 0) || !modulate(a1, 0x20) || cb.stageMisc[1][0] != 1 || cb.stageMisc[1][1] != 1 ||
+            cb.colorOp[2][0] != 1)
+            return -1;
+        stage1 = 16;
+    }
     auto source = [](s32 arg) { return (arg & 0x10) ? -1 : (arg & 0xF) <= 1 ? 0 : (arg & 0xF) == 2 ? 1 : -1; };
     auto pick = [&](const s32* op, bool alpha) {
         switch (op[0]) {
@@ -87,7 +110,7 @@ int SimpleSetup(const DrawCB& cb) {
     const int c = pick(cb.colorOp[0], false), a = pick(cb.alphaOp[0], true);
     if (c < 0 || a < 0) return -1;
     if ((c > 0 || a > 0) && cb.stageMisc[0][1] != 1) return -1;   // (the texture's without one bound: the general)
-    return c * 4 + a;
+    return c * 4 + a + stage1;
 }
 
 f32 AsFloat(u32 v) {
@@ -244,6 +267,9 @@ constexpr u32 kFrames = 2;
 // Sampler slots the device itself uses.
 constexpr u32 kSamplerDefault = 0, kSamplerLinearClamp = 1, kSamplerNearestClamp = 2, kFirstGameSampler = 3;
 constexpr u32 kImageWhite = 0;                        // a white 1x1 texture (an unloadable source)
+// SimpleSetup's results with a variant of their own (shaders/simple.frag MODE; CMakeLists.txt builds the same list)
+constexpr int kSimpleModes[] = {0, 5, 10, 13, 16, 26};
+constexpr u32 kSimpleVariants = sizeof kSimpleModes / sizeof kSimpleModes[0];
 
 }  // namespace
 
@@ -265,6 +291,8 @@ struct DkDevice::Impl {
     DkMemBlock codeMem = nullptr, uniformMem = nullptr, descMem = nullptr;
     DkShader vs, fs, quadVs, clearFs, blitFs;
     DkShader simpleFs;                                // (fs for the commonest stage setups: shaders/simple.frag)
+    DkShader fsEarly, simpleFsEarly;                  // (the two without the alpha test: the depth test first)
+    DkShader modeFs[kSimpleVariants][2];              // (simple_<mode>, [1] _early: kSimpleModes)
     DkGpuAddr drawUbo = 0, quadUbo = 0;
     u32 drawUboSize = 0, quadUboSize = 0;
     DkGpuAddr imageDescAddr = 0, samplerDescAddr = 0;
@@ -351,6 +379,15 @@ struct DkDevice::Impl {
     u64 waitTicks = 0;                                // (the CPU's waits for the GPU and the display, cumulative)
     FrameStats stats, lastStats;                      // (the frame being recorded; the last one the GPU finished)
     void ReadFrameTime(u32 slotIndex);
+    // RequestGpuProfile: the profiled frame's reports (a timestamp and the fragment count per operation, 32 bytes)
+    // and what each operation was; Mark after each operation, ReportProfile once the frame is done
+    static constexpr u32 kMaxProfiled = 4096;
+    DkMemBlock profMem = nullptr;
+    bool profileArmed = false, profiling = false;
+    int experiment = 0;                               // (SetExperiment: 1 every draw with clear.frag)
+    std::vector<std::string> profOps;
+    void Mark(std::string what);
+    void ReportProfile();
 
     bool Init(u32 width, u32 height, std::string& error);
     bool LoadShader(DkShader& shader, const char* path, u32& codeOffset, std::string& error);
@@ -420,6 +457,7 @@ DkDevice::~DkDevice() {
     for (DkMemBlock m : d.imageChunks) dkMemBlockDestroy(m);
     dkMemBlockDestroy(d.descMem);
     if (d.timeMem) dkMemBlockDestroy(d.timeMem);
+    if (d.profMem) dkMemBlockDestroy(d.profMem);
     dkMemBlockDestroy(d.uniformMem);
     dkMemBlockDestroy(d.codeMem);
     dkDeviceDestroy(d.device);
@@ -487,6 +525,17 @@ bool DkDevice::Impl::Init(u32 width, u32 height, std::string& error) {
     if (!LoadShader(vs, "romfs:/shaders/fixedfunction.vert.dksh", code, error) ||
         !LoadShader(fs, "romfs:/shaders/fixedfunction.frag.dksh", code, error) ||
         !LoadShader(simpleFs, "romfs:/shaders/simple.frag.dksh", code, error) ||
+        !LoadShader(fsEarly, "romfs:/shaders/fixedfunction_early.frag.dksh", code, error) ||
+        !LoadShader(simpleFsEarly, "romfs:/shaders/simple_early.frag.dksh", code, error) ||
+        ![&] {
+            for (u32 i = 0; i < kSimpleVariants; ++i)
+                for (u32 e = 0; e < 2; ++e) {
+                    const std::string path = Format("romfs:/shaders/simple_%d%s.frag.dksh", kSimpleModes[i],
+                                                    e ? "_early" : "");
+                    if (!LoadShader(modeFs[i][e], path.c_str(), code, error)) return false;
+                }
+            return true;
+        }() ||
         !LoadShader(quadVs, "romfs:/shaders/quad.vert.dksh", code, error) ||
         !LoadShader(clearFs, "romfs:/shaders/clear.frag.dksh", code, error) ||
         !LoadShader(blitFs, "romfs:/shaders/blit.frag.dksh", code, error) ||
@@ -769,6 +818,59 @@ void DkDevice::Impl::Begin() {
     descriptorsDirty = true;
     boundColor = boundDepth = nullptr;
     if (timeMem) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(timeMem) + slot * 32);
+    if (profileArmed) {
+        profileArmed = false, profiling = true;
+        if (!profMem) {
+            DkMemBlockMaker mm;
+            dkMemBlockMakerDefaults(&mm, device, kMaxProfiled * 32);
+            mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+            profMem = dkMemBlockCreate(&mm);
+        }
+        profOps.clear();
+        Mark("start");
+    }
+}
+
+void DkDevice::Impl::Mark(std::string what) {
+    if (!profiling || profOps.size() >= kMaxProfiled) return;
+    const DkGpuAddr at = dkMemBlockGetGpuAddr(profMem) + profOps.size() * 32;
+    dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+    dkCmdBufReportCounter(cmd, DkCounter_Timestamp, at);
+    dkCmdBufReportCounter(cmd, DkCounter_FragmentShaderInvocations, at + 16);
+    profOps.push_back(std::move(what));
+}
+
+void DkDevice::Impl::ReportProfile() {
+    // (a report: the counter's value, then the timestamp; per operation the timestamp's report, then the count's)
+    const u64* r = static_cast<const u64*>(dkMemBlockGetCpuAddr(profMem));
+    struct Op {
+        double us;
+        u64 frags;
+        u32 index;
+    };
+    std::vector<Op> ops;
+    double total = 0;
+    u64 frags = 0;
+    for (u32 i = 1; i < profOps.size(); ++i) {
+        const u64 t = r[i * 4 + 1] - r[(i - 1) * 4 + 1], f = r[i * 4 + 2] - r[(i - 1) * 4 + 2];
+        ops.push_back({double(dkTimestampToNs(t)) / 1e3, f, i});
+        total += ops.back().us, frags += f;
+    }
+    Log("gpu profile: %zu operations, %.2f ms serialized, %llu fragments", ops.size(), total / 1e3,
+        (unsigned long long)frags);
+    for (const Op& o : ops) Log("gpu op %u: %7.1f us %8llu frags  %s", o.index, o.us, (unsigned long long)o.frags,
+                                profOps[o.index].c_str());
+    // totals by kind: the description up to its first ';' (the shader, blending, target)
+    std::map<std::string, Op> kinds;
+    for (const Op& o : ops) {
+        const std::string& s = profOps[o.index];
+        Op& k = kinds[s.substr(0, s.find(';'))];
+        k.us += o.us, k.frags += o.frags, ++k.index;
+    }
+    std::vector<std::pair<std::string, Op>> sorted(kinds.begin(), kinds.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+    for (const auto& [k, o] : sorted)
+        Log("gpu kind %-40s %4u ops %8.1f us %9llu frags", k.c_str(), o.index, o.us, (unsigned long long)o.frags);
 }
 
 void DkDevice::Impl::ReadFrameTime(u32 slotIndex) {
@@ -1121,6 +1223,9 @@ void DkDevice::SetDiagnostics(bool on) {
     impl_->sync = on;
 }
 
+void DkDevice::RequestGpuProfile() { impl_->profileArmed = true; }
+void DkDevice::SetExperiment(int mode) { impl_->experiment = mode; }
+
 void DkDevice::WaitIdle() {
     if (impl_->queue) dkQueueWaitIdle(impl_->queue);
 }
@@ -1147,6 +1252,7 @@ void DkDevice::Clear(u32 count, const D3DRECT* rects, u32 flags, u32 color, f32 
         if (colour) dkCmdBufClearColorFloat(d.cmd, 0, DkColorMask_RGBA, c[0], c[1], c[2], c[3]);
         if (depth) dkCmdBufClearDepthStencil(d.cmd, (flags & 1) != 0, z, (flags & 2) ? 0xFF : 0, u8(stencil));
         d.Check("whole clear", flags, ct->physicalWidth, ct->physicalHeight);
+        if (d.profiling) d.Mark(Format("clear; %ux%u flags 0x%x", ct->physicalWidth, ct->physicalHeight, flags));
         return;
     }
     if (!colour && !depth) return;
@@ -1187,6 +1293,7 @@ void DkDevice::Clear(u32 count, const D3DRECT* rects, u32 flags, u32 color, f32 
     dkCmdBufBindVtxBufferState(d.cmd, nullptr, 0);
     dkCmdBufDraw(d.cmd, DkPrimitive_TriangleStrip, 4, 1, 0, 0);
     d.Check("rect clear", flags);
+    if (d.profiling) d.Mark(Format("rect clear; %dx%d flags 0x%x", r.x2 - r.x1, r.y2 - r.y1, flags));
 }
 
 void DkDevice::Swap(u32 flags) {
@@ -1234,7 +1341,9 @@ void DkDevice::Present() {
     QuadCB q{};
     q.rect[0] = -1, q.rect[1] = 1, q.rect[2] = 1, q.rect[3] = -1;
     d.DrawQuad(q, d.blitFs, bb->imageId, d.filter == Filter::Nearest ? kSamplerNearestClamp : kSamplerLinearClamp);
+    if (d.profiling) d.Mark(Format("present blit; %ux%u from %ux%u", w, h, bb->physicalWidth, bb->physicalHeight));
     d.DrawOverlay();
+    if (d.profiling) d.Mark("overlay");
     if (!d.screenshot.empty()) d.WriteScreenshot(window);   // (what the screen shows: the overlay too)
     Impl::Frame& f = d.frames[d.slot];
     dkCmdBufReportCounter(d.cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(d.timeMem) + d.slot * 32 + 16);
@@ -1242,6 +1351,7 @@ void DkDevice::Present() {
     f.stats = d.stats, d.stats = {};
     dkQueueSubmitCommands(d.queue, dkCmdBufFinishList(d.cmd));
     dkQueuePresentImage(d.queue, d.swapchain, image);
+    if (d.profiling) dkQueueWaitIdle(d.queue), d.ReportProfile(), d.profiling = false;
     f.submitted = true;
     d.recording = false;
     d.boundColor = d.boundDepth = nullptr;
@@ -1644,7 +1754,14 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
     if (d.descriptorsDirty) dkCmdBufBarrier(d.cmd, DkBarrier_None, DkInvalidateFlags_Descriptors), d.descriptorsDirty = false;
     const int simple = SimpleSetup(cb);
     if (simple >= 0) cb.stageMisc[0][3] = simple, ++d.stats.simple;
-    const DkShader* shaders[2] = {&d.vs, simple >= 0 ? &d.simpleFs : &d.fs};
+    const bool early = rs[RS_ALPHATESTENABLE] == 0;   // (no discard: the depth test before the shader)
+    const DkShader* fs = simple >= 0 ? (early ? &d.simpleFsEarly : &d.simpleFs) : (early ? &d.fsEarly : &d.fs);
+    // a mode's own variant: without the specular add, fog or a YUV texture (the variants leave them out)
+    if (simple >= 0 && cb.misc3[0] == 0 && cb.misc3[2] == 0 && cb.texScale[0][2] == 0 && cb.texScale[1][2] == 0)
+        for (u32 i = 0; i < kSimpleVariants; ++i)
+            if (kSimpleModes[i] == simple) fs = &d.modeFs[i][early];
+    if (d.experiment == 1) fs = &d.clearFs, dkCmdBufBindUniformBuffer(d.cmd, DkStage_Fragment, 1, d.quadUbo, d.quadUboSize);
+    const DkShader* shaders[2] = {&d.vs, fs};
     dkCmdBufBindShaders(d.cmd, DkStageFlag_GraphicsMask, shaders, 2);
     dkCmdBufBindUniformBuffer(d.cmd, DkStage_Vertex, 0, d.drawUbo, d.drawUboSize);
     dkCmdBufBindUniformBuffer(d.cmd, DkStage_Fragment, 0, d.drawUbo, d.drawUboSize);
@@ -1664,6 +1781,23 @@ void DkDevice::Draw(u32 primitive, const u16* list, u32 count, u32 start) {
         dkCmdBufDraw(d.cmd, topo, count, 1, 0, 0);
     }
     d.Check("draw", draws_, fvf, primitive);
+    if (d.profiling) {
+        // kind (shader, blending, target); then the state: alpha test, depth, fog, vertices, viewport, the stages
+        std::string s = Format("%s %s %ux%u; at%u z%u%u fog%u fvf 0x%x prim %u n %u vp %ux%u", simple >= 0 ?
+                               Format("simple%d", simple).c_str() : "general", rs[RS_ALPHABLENDENABLE] ?
+                               Format("blend %x/%x", rs[RS_SRCBLEND], rs[RS_DESTBLEND]).c_str() : "opaque",
+                               ct->physicalWidth, ct->physicalHeight, rs[RS_ALPHATESTENABLE] != 0,
+                               rs[RS_ZENABLE] != 0, rs[RS_ZWRITEENABLE] != 0, rs[RS_FOGENABLE] != 0, fvf, primitive,
+                               count, viewport.Width, viewport.Height);
+        for (u32 st = 0; st < 4 && cb.colorOp[st][0] != 1; ++st) {
+            const Resource* t = textures[st];
+            s += Format(" | %d %x,%x,%x / %d %x,%x", cb.colorOp[st][0], cb.colorOp[st][1], cb.colorOp[st][2],
+                        cb.colorOp[st][3], cb.alphaOp[st][0], cb.alphaOp[st][1], cb.alphaOp[st][2]);
+            if (t) s += Format(" tex %ux%u f%x%s", t->width, t->height, t->format,
+                               d.targets.count(t->parent ? t->parent : t) ? " rt" : "");
+        }
+        d.Mark(std::move(s));
+    }
     ++draws_;
 }
 

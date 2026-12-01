@@ -467,6 +467,22 @@ C. Carried over from M5 (open, 2026-12-01):
     The 1785 MHz handheld run had GPU peak 9.0 ms; the GPU clock of that run was not recorded, so the cause of the
     handheld GPU times is not known yet. Docked, the overlay is readable (the trainer's messages in the capture-button
     screenshots, `build/m6_shots/`). Open: 1-6 at stock clocks, handheld first (GPU-bound).
+    1-6 handheld at stock clocks, done (2026-12-01): autotest `gpuprof` (DkDevice::RequestGpuProfile) profiles one frame
+    with every operation serialized (a full barrier, then a timestamp and the fragment shader invocation count after
+    each; the barriers add ~33 us per operation, so a draw's cost is its time above that). 1-6's frame: 461 draws, 5.1M
+    fragments for 0.92M pixels, the time spread over the draws at 2-4 ns per fragment, the general program's
+    two-stage MODULATE draws at 14-19 ns. `gpuexp` 1 (every draw with clear.frag) took the blended draws from 3.0 to
+    0.1 ms above the floor: the cost is the uber-shaders' per-pixel work, not the raster, depth or blending. Changes:
+    simple.frag also covers stage 1 MODULATE of its TEXTURE and CURRENT (mode + 16: 1-6's walls, off the general
+    program); variants built from the same sources (CMakeLists.txt, inline.cmake's defines): `_early` without the
+    alpha test (its discard forces the depth test after the shader) with early_fragment_tests, and `simple_<mode>` for
+    the modes 0 5 10 13 16 26 with the mode a constant and no specular, fog or YUV. A warp straight from the main
+    menu keeps drawing 1-1 (the same 423 draws, whatever the level's name): test a level after another level's warp.
+    Full bench at stock handheld (`build/m6_stock_handheld2.log`), GPU per frame, level average, before / after:
+    1-6 14.9 / 7.0 ms (peak 21.4 / 11.9), 1-4 11.7 / 9.4, 1-5 11.4 / 7.8, 2-1 11.3 / 6.1, the rest 8.5-11.2 / 4.1-7.1.
+    Every level holds 60 fps once loaded; the windows left below 60 are 1-6's and 2-1's first after the load (a
+    0.55 s frame at the transition: item 15). Screenshots of 1-7 against the previous build: 33 pixels of 921,600
+    differ by more than 8 levels (1-6's tour ran a different path: the same look by eye).
 13. The image: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only by eye in four screenshots
     (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Checked again by eye in the M6 tours' screenshots (all 22
     level codes, both aspects).

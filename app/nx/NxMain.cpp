@@ -297,6 +297,8 @@ int main(int argc, char** argv) {
                 profileLabel = "audio", profileEnd = f + s32(a.value);
             } else if (a.command == "cheat") trainer.Cheat(int(a.value));
             else if (a.command == "skipmovie") trainer.SkipMovie();
+            else if (a.command == "gpuprof") device.RequestGpuProfile();
+            else if (a.command == "gpuexp") device.SetExperiment(int(a.value));
             else if (a.command == "scale") device.SetRenderScale(a.value), nx::Log("render scale %.3f", device.RenderScale());
         }
         trainer.Draw();                               // (the overlay: drawn by this frame's Swap or Present)

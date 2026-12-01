@@ -13,6 +13,10 @@
 //   cheat <frame> <n>               the trainer's cheat n: 0 health, 1 ammo, 2 lives, 3 charge, 4 invulnerable, ...
 //   skipmovie <frame>               the trainer's skip movie (when one plays)
 //   scale <frame> <factor>          the render scale (DkDevice::SetRenderScale; 0 = auto)
+//   shottag <tag>                   the tour's screenshots named shots/<tag>_w<W>_code<NN>.tga (two builds' tours
+//                                   kept side by side)
+//   gpuexp <frame> <mode>           a GPU cost experiment (DkDevice::SetExperiment: 1 every draw with clear.frag)
+//   gpuprof <frame>                 the next frame profiled on the GPU, per draw (DkDevice::RequestGpuProfile)
 //   profile <frame> <frames>        the main thread sampled for <frames> frames (NxProfiler.h), then reported
 //   profile_audio <frame> <frames>  the same for the audio mix thread (core 2) instead of the main thread
 //   dspbench                        before the game starts: src/nx/NxDspBench.h (the DSP interpreter's output hashes
@@ -68,6 +72,7 @@ private:
     bool active_ = false, quit_ = false;
     u32 quitFrame_ = 0, shotEvery_ = 0, recordSeconds_ = 0;
     bool dspBench_ = false;
+    std::string shotTag_;                             // (shottag: the tour shots' name prefix)
     std::vector<u32> shots_;
     struct NamedShot {
         u32 frame;

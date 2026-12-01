@@ -2,6 +2,11 @@
 // The D3D8 fixed-function pixel stage: base/src/render/xd3d/fixedfunction.hlsl PSMain, line for line.
 #include "draw.glsl"
 
+// EARLY_Z (the _early variant, for draws without the alpha test): no discard, so the depth test runs before the shader
+#ifdef EARLY_Z
+layout(early_fragment_tests) in;
+#endif
+
 layout(location = 0) in vec4 iD0;
 layout(location = 1) in vec4 iD1;
 layout(location = 2) flat in vec4 iFd0;
@@ -101,6 +106,7 @@ void main() {
     vec4 c = current;
     if (misc3.x > 0.5) c.rgb = clamp(c.rgb + spec.rgb, 0.0, 1.0);
     if (misc3.z > 0.5) c.rgb = mix(fogColor.rgb, c.rgb, clamp(iFog.x, 0.0, 1.0));
+#ifndef EARLY_Z
     if (alphaTest.x > 0.5) {
         int f = int(alphaTest.y);
         float r = alphaTest.z, v = floor(c.a * 255 + 0.5) / 255;   // (HLSL round: c.a is never negative)
@@ -108,5 +114,6 @@ void main() {
                   (f == 5 && v != r) || (f == 6 && v >= r);
         if (!ok) discard;
     }
+#endif
     outColor = c;
 }

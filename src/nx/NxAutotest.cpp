@@ -45,7 +45,7 @@ void Autotest::LoadText(const std::string& script) {
         } else if (!std::strcmp(cmd, "record") && std::sscanf(line, "%*s %u", &a) == 1) {
             recordSeconds_ = a;
         } else if ((!std::strcmp(cmd, "warp") || !std::strcmp(cmd, "cheat") || !std::strcmp(cmd, "scale") ||
-                    !std::strcmp(cmd, "profile") || !std::strcmp(cmd, "profile_audio")) &&
+                    !std::strcmp(cmd, "profile") || !std::strcmp(cmd, "profile_audio") || !std::strcmp(cmd, "gpuexp")) &&
                    std::sscanf(line, "%*s %u %f", &a, &x) == 2) {
             actions_.push_back({a, cmd, x});
         } else if (unsigned first = 0, last = 21; !std::strcmp(cmd, "bench") &&
@@ -54,9 +54,11 @@ void Autotest::LoadText(const std::string& script) {
         } else if (unsigned first = 0, last = 21; !std::strcmp(cmd, "tour") &&
                    std::sscanf(line, "%*s %u %u %u %u", &a, &c, &first, &last) >= 2) {
             Tour(a, c, first, last);
+        } else if (!std::strcmp(cmd, "shottag") && std::sscanf(line, "%*s %31s", arg) == 1) {
+            shotTag_ = std::string(arg) + "_";
         } else if (!std::strcmp(cmd, "dspbench")) {
             dspBench_ = true;
-        } else if (!std::strcmp(cmd, "skipmovie") && std::sscanf(line, "%*s %u", &a) == 1) {
+        } else if ((!std::strcmp(cmd, "skipmovie") || !std::strcmp(cmd, "gpuprof")) && std::sscanf(line, "%*s %u", &a) == 1) {
             actions_.push_back({a, cmd, 0});
         } else if (!std::strcmp(cmd, "quit") && std::sscanf(line, "%*s %u", &a) == 1) {
             quit_ = true, quitFrame_ = a;
@@ -186,7 +188,8 @@ std::string Autotest::Screenshot(u32 frame) const {
     if (!active_) return {};
     for (const NamedShot& s : named_)
         if (s.frame == frame)   // (the canvas width in the name: the 16:9 and 4:3 tours kept side by side)
-            return std::string(kHomeDir) + "/shots/w" + std::to_string(ni::ScreenCanvas::width) + "_" + s.name;
+            return std::string(kHomeDir) + "/shots/" + shotTag_ + "w" + std::to_string(ni::ScreenCanvas::width) + "_" +
+                   s.name;
     const bool due = std::find(shots_.begin(), shots_.end(), frame) != shots_.end() ||
                      (shotEvery_ && frame && frame % shotEvery_ == 0);
     if (!due) return {};
