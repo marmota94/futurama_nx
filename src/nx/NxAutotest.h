@@ -14,6 +14,7 @@
 //   skipmovie <frame>               the trainer's skip movie (when one plays)
 //   scale <frame> <factor>          the render scale (DkDevice::SetRenderScale; 0 = auto)
 //   profile <frame> <frames>        the main thread sampled for <frames> frames (NxProfiler.h), then reported
+//   profile_audio <frame> <frames>  the same for the audio mix thread (core 2) instead of the main thread
 //   bench <frame> <frames> [<first> <last>]   the level tour (M5's measurement): from <frame>, every level code
 //                                   first..last (default 0..21) in turn for <frames> frames each: the warp, its
 //                                   intro movie skipped, then walking and attacking with health refilled; each

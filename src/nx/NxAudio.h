@@ -6,6 +6,8 @@
 
 #include "core/Types.h"
 
+#include <switch.h>
+
 #include <string>
 
 namespace fut::nx {
@@ -23,6 +25,8 @@ struct AudioStats {
 };
 
 AudioStats GetAudioStats();
+// The mix thread (the profiler's other target: autotest `profile_audio`); INVALID_HANDLE before the output starts.
+Handle AudioThreadHandle();
 
 // Test support: the output's first `seconds` (from the call) kept in memory as it goes to audout, then written as a
 // 48 kHz s16 WAV by AudioRecordSave (on the main thread, at the end: no SD card writes on the audio thread).

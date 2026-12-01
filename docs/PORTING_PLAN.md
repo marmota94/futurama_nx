@@ -349,7 +349,8 @@ canvas at 640 (`app/nx/NxMain.cpp`, `ni::ScreenCanvas::width = 640`) and has no 
 
 Done when: all worlds checked at 16:9, HUD and menus correct, 4:3 output unchanged.
 
-State (2026-12-01): **done handheld; the docked run is left** (C 12). Measured with nobody at the Switch:
+State (2026-12-01): **done handheld; docked runs, but the audio mix does not keep up at stock clocks** (C 12).
+Measured with nobody at the Switch:
 
 - 16:9 in the code (A 1-6): `src/nx/NxConfig.h` reads / writes `config.ini` (`aspect`, default 16:9; the launch
   argument `aspect=` wins, `tools/deploy.sh --aspect`); NxMain sizes the canvas from it as GameMain does (854 x 480;
@@ -423,6 +424,21 @@ C. Carried over from M5 (open, 2026-12-01):
     autotest `bench` tour docked: 60 fps with no missed frame, GPU time against the 16.6 ms budget (at 16:9 the canvas
     is 854 x 480, so 2x is 1708 x 960), overlay readable. With the dock, tools/deploy.sh needs nobody at the Switch
     as before (the dev loop).
+    Run 2026-12-01 (`build/m6_benchdock.log`, `tools/bench_report.py`): docked starts at 1920 x 1080, render scale 2x;
+    undocking and docking again while playing switch the swap chain both ways (1280 x 720 1.5x / 1920 x 1080 2x, a
+    hitch of about 4 frames), picture and sound right (checked at the Switch). Bench tour docked: GPU peak 12.3 ms
+    (1-6); 60 fps but 1-7 (32 missed frames), 2-1 (4), 3-4 (2). But the CPU times are 1.7x the handheld bench's
+    and the audio mix runs at 92-109% load (5.0-7.2 ms per 5.33 ms buffer): the sound stutters, while the
+    underrun counter stays at 0 (it only counts an empty queue). Cause: the clocks. Status Monitor shows 1020 MHz
+    docked, and sys-clk had a profile for the hbl host title (05446530ACA7E000, from the crash report names) with
+    `handheld_charging_official_cpu=1785`: every handheld measurement of M4-M6 ran at 1785 MHz on the charger, not
+    at stock. With that profile off (2026-12-01), handheld at 1020 shows the same 92-95% mix load.
+    The mix at 1020 MHz (autotest `profile_audio`, the sampling profiler on the audio thread): no waits, ~90% in the
+    DSP56300 interpreter (StepOne's dispatch, operand moves, address generation), the VP ~2%. A histogram of the
+    DSP PCs (an experiment, not kept): 10,455 instructions per 32-sample frame (effects 2-8 already skipped), spread
+    over the executive and effects 0, 1, 9 with no wait loop to cut, i.e. ~55 host cycles per DSP instruction.
+    Open: the interpreter must get about 2x faster (or the mix must run elsewhere) for stock clocks; the docked
+    bench to run again after that fix. The CPU times of M5 / M6 (handheld) are at 1785 MHz and need re-measuring.
 13. The image: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only by eye in four screenshots
     (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Checked again by eye in the M6 tours' screenshots (all 22
     level codes, both aspects).

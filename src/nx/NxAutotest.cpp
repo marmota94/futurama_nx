@@ -45,7 +45,7 @@ void Autotest::LoadText(const std::string& script) {
         } else if (!std::strcmp(cmd, "record") && std::sscanf(line, "%*s %u", &a) == 1) {
             recordSeconds_ = a;
         } else if ((!std::strcmp(cmd, "warp") || !std::strcmp(cmd, "cheat") || !std::strcmp(cmd, "scale") ||
-                    !std::strcmp(cmd, "profile")) &&
+                    !std::strcmp(cmd, "profile") || !std::strcmp(cmd, "profile_audio")) &&
                    std::sscanf(line, "%*s %u %f", &a, &x) == 2) {
             actions_.push_back({a, cmd, x});
         } else if (unsigned first = 0, last = 21; !std::strcmp(cmd, "bench") &&

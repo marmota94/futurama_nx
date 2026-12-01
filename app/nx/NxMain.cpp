@@ -280,7 +280,10 @@ int main(int argc, char** argv) {
                 nx::Log("image memory: %llu MB", (unsigned long long)(device.ImageBytes() >> 20));
                 trainer.Warp(int(a.value));
             } else if (a.command == "profile") nx::ProfilerInit(), nx::ProfilerStart(), profileEnd = f + s32(a.value);
-            else if (a.command == "cheat") trainer.Cheat(int(a.value));
+            else if (a.command == "profile_audio") {
+                nx::ProfilerInit(), nx::ProfilerTarget(nx::AudioThreadHandle()), nx::ProfilerStart();
+                profileLabel = "audio", profileEnd = f + s32(a.value);
+            } else if (a.command == "cheat") trainer.Cheat(int(a.value));
             else if (a.command == "skipmovie") trainer.SkipMovie();
             else if (a.command == "scale") device.SetRenderScale(a.value), nx::Log("render scale %.3f", device.RenderScale());
         }

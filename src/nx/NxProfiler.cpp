@@ -88,6 +88,10 @@ void ProfilerInit() {
     samplerMade = true;
 }
 
+void ProfilerTarget(Handle thread) {
+    if (thread != INVALID_HANDLE) target = thread;
+}
+
 void ProfilerStart() {
     mutexLock(&lock);
     counts.clear(), slowCounts.clear(), frame.clear();

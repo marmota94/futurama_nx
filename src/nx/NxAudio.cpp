@@ -31,6 +31,7 @@ namespace {
 
 const char* lastError = "";
 bool audoutUp = false;
+Handle mixThread = INVALID_HANDLE;
 
 std::mutex statsLock;
 AudioStats stats;                                 // (published once a second)
@@ -113,6 +114,8 @@ void Run(void* arg) {
 }
 
 }  // namespace
+
+Handle AudioThreadHandle() { return mixThread; }
 
 AudioStats GetAudioStats() {
     std::lock_guard g(statsLock);
@@ -226,6 +229,7 @@ bool SDL_ResumeAudioStreamDevice(SDL_AudioStream* s) {
         return false;
     }
     s->started = true;
+    mixThread = s->thread.handle;
     {
         std::lock_guard g(statsLock);
         stats.running = true;

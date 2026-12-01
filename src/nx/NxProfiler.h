@@ -6,9 +6,12 @@
 
 #include "core/Types.h"
 
+#include <switch.h>
+
 namespace fut::nx {
 
 void ProfilerInit();                                  // on the main thread: the thread to sample
+void ProfilerTarget(Handle thread);                   // another thread instead (the audio mix), until the next call
 void ProfilerStart();                                 // (samples from now; the counts of the last report cleared)
 void ProfilerStop();
 void ProfilerReport(const char* label, u32 blocks);   // the `blocks` busiest blocks to the log
