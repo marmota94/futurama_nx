@@ -13,6 +13,19 @@ trainer overlay (hold - and press R) has cheats, level select, the aspect and th
 [docs/PORTING_PLAN.md](docs/PORTING_PLAN.md). Install with the
 [web installer](https://marmota94.github.io/futurama_nx_installer/) (see [Install](#install)).
 
+## Pending
+
+- **Load hitches:** the first frames after a level loads, a respawn or a skipped movie take up to about 0.55 s
+  (the frames still dropped on entering 1-6 and on the first visit to 2-1).
+- **Heap growth:** the heap grows from about 155 MB to about 550 MB over a tour of every level (a leak or caches
+  the original keeps too: not known yet).
+- **Docked re-check:** the faster shaders (2026-12-01) are measured handheld; the full level tour docked has not
+  been run with them yet.
+- **Image check:** the renderer's changes are checked by eye and on screenshots of some levels, not pixel by pixel
+  in every level.
+
+Details: the plan's M6 state, items 12-15 ([docs/PORTING_PLAN.md](docs/PORTING_PLAN.md)).
+
 ## Milestones (in order)
 
 | # | Milestone | Done when |
