@@ -281,7 +281,8 @@ Done when: music, SFX, speech in all 5 languages and movie audio play with no un
 State (2026-12-01): **done when met handheld** (decision: the docked check moves to M6, with the widescreen
 work; the docked code is in but not run). Measured with nobody at the Switch: autotest `bench` warps through all 22
 level codes (the trainer's warp, intro movie skipped, walking and attacking with health refilled, 50 s each), and
-`tools/bench_report.py` sums the 5 s log lines per level. Stock clocks, render scale 1.5x (960 x 720):
+`tools/bench_report.py` sums the 5 s log lines per level. Render scale 1.5x (960 x 720); CPU at 1785 MHz, not stock
+(a sys-clk profile for the hbl host title, found in M6 C 12: the stock-clock figures are in M6's state):
 
 | | Before M5 | After M5 |
 |---|---|---|
@@ -312,7 +313,7 @@ What it took (measured, in order of effect):
 Found on the way: a thread still running when the app quits crashes the next build (hbl loads it into the same
 process: an instruction abort in unmapped code), so the profiler's thread is joined before exit.
 
-Docked (written, not run on the Switch): appletGetOperationMode each frame; docked the swap chain is 1920 x 1080
+Docked (written here, run in M6 C 12): appletGetOperationMode each frame; docked the swap chain is 1920 x 1080
 and the render scale auto 2x (1280 x 960; 2.25x would cost the GPU 2.25 times the pixels at twice the clock); the
 overlay keeps its 1280 x 720 layout, stretched.
 
@@ -349,8 +350,8 @@ canvas at 640 (`app/nx/NxMain.cpp`, `ni::ScreenCanvas::width = 640`) and has no 
 
 Done when: all worlds checked at 16:9, HUD and menus correct, 4:3 output unchanged.
 
-State (2026-12-01): **done handheld; docked runs, but the audio mix does not keep up at stock clocks** (C 12).
-Measured with nobody at the Switch:
+State (2026-12-01): **done**: every item below checked on the Switch, handheld and docked. Open, for performance:
+level 1-6 at stock clocks (30 fps handheld, 52 docked, C 12). Measured with nobody at the Switch:
 
 - 16:9 in the code (A 1-6): `src/nx/NxConfig.h` reads / writes `config.ini` (`aspect`, default 16:9; the launch
   argument `aspect=` wins, `tools/deploy.sh --aspect`); NxMain sizes the canvas from it as GameMain does (854 x 480;
@@ -374,6 +375,7 @@ Measured with nobody at the Switch:
   turret view: the game runs on the real clock, so animations are a few frames apart), one by a movie frame.
 - Performance at 16:9 handheld (B 11): the `bench` tour as M5: 60 fps in every level; GPU peak 9.0 ms (7.0 at 4:3);
   CPU 3.2-7.0 ms per frame. The missed frames left are 2-1's (30, the same in M5's bench) and one 0.54 s frame in 1-6.
+  These were at 1785 MHz; at stock clocks see C 12.
 - Heap (C 14): a port leak, now fixed. The game releases its textures and buffers when a level unloads, but
   XD3DDevice::Release only counted down (the CPU copy of every buffer and texture stayed), a surface never gave back
   its texture's reference, and DkDevice never reused image memory or descriptor slots. `patches/0002-xd3d-release-
@@ -447,8 +449,24 @@ C. Carried over from M5 (open, 2026-12-01):
     accumulator moves (the limiter inline), register moves and (Rn+disp) moves 438 (full chain 1520 -> 1009). The
     patch was reviewed against the original for exactness (a DO at the instruction limit or overflowing the stack
     ran its first body instruction: fixed, with a complete PC / SR for the peripherals).
-    Open: the bench tour at stock clocks with this build (handheld and docked: the mix load, which should be
-    ~70% in 1-1 from 94%); the CPU times of M5 / M6 (handheld) are at 1785 MHz and need re-measuring.
+    Bench tours at stock clocks with this build (2026-12-01, `build/m6_stock_handheld.log`,
+    `build/m6_stock_docked.log`; Status Monitor: CPU 1020 MHz, GPU 768 MHz docked). `dspbench` on the Switch first:
+    the same hashes (game 2905eb27aa7b0141 at 426 us per frame, full 847c3ae6c10adee3 at 994 us), so the DO fix is
+    bit-exact on the device too. The mix: 63% load in 1-1 (94% before), 63-88% per level on average, peaks of 95-96%
+    in 1-5, 1-7 and 3-4, no underrun; the sound clean by ear docked in 1-5, 1-7 and 3-4. CPU per frame, level
+    average, 4.5-11.9 ms in both modes (1785 MHz: 3.2-7.0).
+
+    | | Handheld (1280 x 720, 1.5x) | Docked (1920 x 1080, 2x) |
+    |---|---|---|
+    | Levels at 60 fps (of 21 tour stops) | 17 | 18 |
+    | 1-6 | 30 fps, 405 missed frames | 52 fps, 40 missed |
+    | 2-1 (first visit; M5 the same) | 32 missed | 33 missed |
+    | 1-4 / 3-4 | 2 / 1 missed | 1 / 1 missed |
+    | GPU per frame, peak | 21.4 ms (1-6; 9-12 ms average elsewhere) | 13.5 ms (1-6) |
+
+    The 1785 MHz handheld run had GPU peak 9.0 ms; the GPU clock of that run was not recorded, so the cause of the
+    handheld GPU times is not known yet. Docked, the overlay is readable (the trainer's messages in the capture-button
+    screenshots, `build/m6_shots/`). Open: 1-6 at stock clocks, handheld first (GPU-bound).
 13. The image: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only by eye in four screenshots
     (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Checked again by eye in the M6 tours' screenshots (all 22
     level codes, both aspects).
@@ -461,7 +479,8 @@ C. Carried over from M5 (open, 2026-12-01):
 
 D. Close:
 
-16. README (the worlds' visible edges, the `config.ini` keys) and this section's state updated; commit.
+16. README (the worlds' visible edges, the `config.ini` keys) and this section's state updated; commit. Done
+    2026-12-01.
 
 ### 4.1 Tools
 
