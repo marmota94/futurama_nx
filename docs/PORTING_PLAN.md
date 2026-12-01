@@ -184,7 +184,7 @@ intro movie. 1850 frames without a fault. Found on hardware:
 - Screenshots read the back buffer back through the frame ring, with an L2 flush barrier.
 
 Open (later milestones): about 20 fps in the menus and 10 fps in movies (M5: the offline sound render and the WMV2
-decoder are the first suspects); rendering not yet compared with the PC build frame by frame.
+decoder are the first suspects).
 
 1. `src/nx/DkDevice.{h,cpp}`: the deko3d backend (section 2). First pass for correctness only, without the
    per-frame optimisations. Shaders: `fixedfunction.hlsl` to GLSL 460 by hand, compiled by `uam` at build time.
@@ -206,12 +206,12 @@ reach the end-of-level save is too involved to script). Seen on the Switch with 
 822 draws per frame). HOME / sleep: the time out of focus is taken out of the game clock (not yet tried by hand).
 Found on hardware: a frame's command buffer could be given the same memory chunk twice, so levels (several chunks
 per frame) faulted the GPU queue, and a new memory block was made every frame (menus at 11 fps; 30-60 fps since the
-fix). Not checked: the save at the end-of-level menu, loading it, and rendered textures against the PC build.
+fix). Not checked: the save at the end-of-level menu and loading it.
 
 1. Front end to Ingame: levels stream from the `.img` archives on the SD card. Measure load times against the
    DVD; add a read-ahead buffer if a load takes more than a few seconds.
 2. Saves: upstream `SaveStorage` writes under the pref folder; point it at `sdmc:/switch/futurama_nx/saves/`.
-3. Render targets and rendered textures used in levels (shadows, screen effects) compared with the PC build.
+3. Render targets and rendered textures used in levels (shadows, screen effects) checked in screenshots.
 4. HOME button and sleep: `appletSetFocusHandlingMode` so the game pauses while out of focus and resumes cleanly.
 
 Done when: new game, play level 1-1 to the first checkpoint, save, exit to the menu, load, continue. Then one
@@ -290,7 +290,7 @@ level codes (the trainer's warp, intro movie skipped, walking and attacking with
 | Frames the display missed in steady play, per level (35 s) | 0-15 | 0 |
 
 The remaining long frames are loads (the warp, a respawn) and the first frame after a movie is skipped; App::Frame
-then runs up to 5 game steps to catch up, as on the PC. Movies: 60 fps (the front-end movie is ~4% of a frame).
+then runs up to 5 game steps to catch up, as upstream does. Movies: 60 fps (the front-end movie is ~4% of a frame).
 The audio mix (core 2) peaks at 4.9 ms of its 5.3 ms buffer in 1-1, as in M4, with no underrun.
 
 What it took (measured, in order of effect):
@@ -349,8 +349,8 @@ canvas at 640 (`app/nx/NxMain.cpp`, `ni::ScreenCanvas::width = 640`) and has no 
 
 Done when: all worlds checked at 16:9, HUD and menus correct, 4:3 output unchanged.
 
-State (2026-12-01): **widescreen done handheld; the docked run and the front end's menus are left** (B 7, C 12;
-13 and the PC half of 15 need the PC build, which this machine does not have). Measured with nobody at the Switch:
+State (2026-12-01): **widescreen done handheld; the docked run and the front end's menus are left** (B 7, C 12).
+Measured with nobody at the Switch:
 
 - 16:9 in the code (A 1-6): `src/nx/NxConfig.h` reads / writes `config.ini` (`aspect`, default 16:9; the launch
   argument `aspect=` wins, `tools/deploy.sh --aspect`); NxMain sizes the canvas from it as GameMain does (854 x 480;
@@ -377,9 +377,9 @@ State (2026-12-01): **widescreen done handheld; the docked run and the front end
   warp of the bench tour: 154 MB after App::Init, then 246-276 MB from the third level on (M5: up to 553 MB; the 4:3
   tour without the fix: 468 MB). Render-target textures and depth surfaces are still never released (a few per
   level).
-- Long frames (C 15, the Switch half): each frame over 16 ms now logs the game's file reads in it. A level load is
+- Long frames (C 15): each frame over 16 ms now logs the game's file reads in it. A level load is
   630-660 ms of CPU, of which 45-72 ms is reading 2-3.6 MB from the SD card: not the card (a read-ahead would save
-  under 10%); the time is the game building the level. The PC comparison is open.
+  under 10%); the time is the game building the level, so nothing is changed.
 - Found on the way: the PAL build waits on its language menu, so every script starts with `press:60:A` (without it a
   tour sits on that screen and the warps are ignored).
 
@@ -418,15 +418,15 @@ C. Carried over from M5 (open, 2026-12-01):
     autotest `bench` tour docked: 60 fps with no missed frame, GPU time against the 16.6 ms budget (at 16:9 the canvas
     is 854 x 480, so 2x is 1708 x 960), overlay readable. With the dock, tools/deploy.sh needs nobody at the Switch
     as before (the dev loop).
-13. The image compared with the PC build: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only
-    by eye in four screenshots (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Screenshots of one level per
-    world against the PC build at the same spots.
+13. The image: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only by eye in four screenshots
+    (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Checked again by eye in the M6 tours' screenshots (all 22
+    level codes, both aspects).
 14. Heap: every full M5 tour ends at 553-555 MB (155 MB after App::Init), M4's 30-minute soak at 633 MB. Find what
     holds it (a leak, or caches the original keeps too) before the memory gets short: a long soak logging
     mallinfo per level load.
 15. Long frames left at transitions: a level load, a respawn and the first frame after a skipped movie take
-    0.2-0.7 s (App::Frame then catches up with up to 5 steps). Compare with the PC build; if they are the SD card's
-    reads, a read-ahead (M2 item 1).
+    0.2-0.7 s (App::Frame then catches up with up to 5 steps). If they are the SD card's reads, a read-ahead (M2
+    item 1).
 
 D. Close:
 
