@@ -184,7 +184,7 @@ intro movie. 1850 frames without a fault. Found on hardware:
 - Screenshots read the back buffer back through the frame ring, with an L2 flush barrier.
 
 Open (later milestones): about 20 fps in the menus and 10 fps in movies (M5: the offline sound render and the WMV2
-decoder are the first suspects); sound is silent (M4); rendering not yet compared with the PC build frame by frame.
+decoder are the first suspects); rendering not yet compared with the PC build frame by frame.
 
 1. `src/nx/DkDevice.{h,cpp}`: the deko3d backend (section 2). First pass for correctness only, without the
    per-frame optimisations. Shaders: `fixedfunction.hlsl` to GLSL 460 by hand, compiled by `uam` at build time.
@@ -243,6 +243,30 @@ skip intermissions). The trainer calls it directly, so it changes no game logic 
 Done when: every entry works in a level and in the front end, and a level warp from the pause state does not crash.
 
 ### M4: sound
+
+State (2026-11-30): **done when met on the Switch** (scripted, recorded: autotest `record <seconds>` writes the
+output to `audio.wav`). `src/nx/NxAudio.cpp` puts audout behind the SDL3 shim's audio stream, so upstream
+`SdlSoundBackend` and `MovieService` run unchanged: a thread on core 2 (priority 0x2B) keeps 4 buffers of 256 frames
+queued (48 kHz stereo s16), each filled by the backend's callback (VP + GP DSP56300 + EP mix). The mix costs about
+3 ms per 5.3 ms buffer (56% of core 2) in the front end and movies, 4.3-4.5 ms (80-85%, longest 4.8 ms) in level
+1-1; since it left the main thread (M1-M3 rendered it offline there) menus, movies and level 1-1 run at 60 fps. Music, menu SFX, movie audio and the level intro movie's speech play
+in all 5 PAL languages (English, Français, Deutsch, Italiano, Español: menus in the language, speech differs);
+A 30-minute soak (109000 frames: front end, a new game, then level 1-1 under scripted input) logged no
+underrun. The perf overlay shows the mix ms, its load and the underruns; the 5 s log line too. Found on hardware:
+
+- With 4 buffers of 1024 frames (85 ms queued, the first plan) the mix runs that far ahead of the movie clock, and
+  the movie's 2-packet audio stream ran dry before the decoder submitted the next packet: a 45-70 ms dropout about
+  every 1.15 s of a movie. With 256-frame buffers (21 ms): none.
+- The dev loop never replaced a running build since M1: the running `.nro` is open while its romfs is mounted, so
+  the delete failed (silently). The received build stays as `<name>.part` until `romfsExit`, then replaces it.
+- A lost nxlink link (Wi-Fi, nxlink gone) blocked the game in its next stdout / stderr write (a 12 s frame, then a
+  hang). `log.txt` is written first now; the socket has a 2 s send timeout and is shut at the first failed line.
+- Screenshots (a 3.6 MB write to the SD card on the main thread) stall a frame by ~200 ms: a gap in movie audio.
+  Test runs that check audio take no screenshots.
+
+Not checked: level SFX by ear (level 1-1 was not recorded, only soaked), A/V sync by eye (the dropouts were the sync
+symptom; the output now runs at most 21 ms ahead). For M5: the level mix leaves core 2 only ~15% headroom (the
+DSP56300 interpreter first), and the heap grew from 155 to 633 MB over the soak (to check for a leak).
 
 1. Shim `SDL_AudioStream` fed by an `audout` thread: 48 kHz stereo s16, 3-4 buffers of 1024 frames, thread on
    core 2, float to s16 with clamping.

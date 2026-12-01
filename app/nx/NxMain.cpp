@@ -2,8 +2,9 @@
 // decompiled renderer), on the Switch: the deko3d backend (nx/DkDevice.h) instead of D3D11, libnx pads
 // (nx/NxGamepads.h), fixed paths on the SD card (nx/NxLauncher.h), the clock from armGetSystemTick.
 //
-// Sound runs offline in M1 (the SDL shim has no audio output yet: the backend renders and drops each frame's
-// samples, so the game logic still sees voices end). Saves go to sdmc:/switch/futurama_nx/saves.
+// Sound: the upstream SdlSoundBackend through audout (nx/NxAudio.h: the SDL shim's audio stream, pulled by a thread
+// on core 2). Without audout it runs offline as upstream does (each frame's samples rendered and dropped, so the game
+// logic still sees voices end). Saves go to sdmc:/switch/futurama_nx/saves.
 //
 // Test support, for runs with nobody at the Switch: stdout over nxlink and log.txt (nx/NxLog.h), the dev loop that
 // takes the next build (nx/NxDevLoop.h: the game quits into it), scripted input / screenshots / quit
@@ -19,6 +20,7 @@
 #include "game/sound/GameSound.h"
 #include "game/text/TextObject.h"
 #include "nx/DkDevice.h"
+#include "nx/NxAudio.h"
 #include "nx/NxAutotest.h"
 #include "nx/NxDevLoop.h"
 #include "nx/NxGamepads.h"
@@ -90,9 +92,11 @@ int Fail(const std::string& text) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (R_SUCCEEDED(socketInitializeDefault())) nxlink = nxlinkStdio() >= 0;
+    int nxlinkSocket = -1;
+    if (R_SUCCEEDED(socketInitializeDefault())) nxlinkSocket = nxlinkStdio(), nxlink = nxlinkSocket >= 0;
     nx::LogOpen();
-    nx::Log("futurama_nx M1 (" __DATE__ " " __TIME__ "), stdout over nxlink: %s", nxlink ? "yes" : "no");
+    nx::LogSetStdoutSocket(nxlinkSocket);
+    nx::Log("futurama_nx (" __DATE__ " " __TIME__ "), stdout over nxlink: %s", nxlink ? "yes" : "no");
     if (appletGetAppletType() != AppletType_Application)
         nx::Log("warning: not in title takeover (applet mode has little memory): hold R when starting a game");
     LogMemory("start");
@@ -103,8 +107,9 @@ int main(int argc, char** argv) {
     if (devLoop) nx::DevLoopStart();
     auto finish = [&](int rc) {
         nx::DevLoopStop();
-        nx::LogClose();
         romfsExit();
+        nx::DevLoopInstall();                         // (the running .nro is closed only now)
+        nx::LogClose();
         socketExit();
         return rc;
     };
@@ -156,10 +161,11 @@ int main(int argc, char** argv) {
     game::app::HostSaveStorage saves(saveDir);
     saves.readDisc = [&](const std::string& path, std::vector<u8>& out) { return vfs.ReadFile(path, out); };
 
-    // the sound layer as upstream (SdlSoundBackend with the step-based voice status), offline until M4
+    // the sound layer as upstream (SdlSoundBackend with the step-based voice status); offline if audout fails
     platform::SdlSoundBackend::Options audioOptions;
     audioOptions.stepStatus = true;
     platform::SdlSoundBackend soundBackend(audioOptions);
+    if (autotest.RecordSeconds()) nx::AudioRecordStart(autotest.RecordSeconds());
     const bool soundOffline = !soundBackend.Init();
     if (soundOffline) soundBackend.InitOffline();
     nx::Log("sound: %s", soundOffline ? "offline (silent)" : "audout");
@@ -250,14 +256,18 @@ int main(int argc, char** argv) {
         ++framesThisSecond;
         if (Seconds(t1 - second) >= 5.0) {
             const double s = Seconds(t1 - second);
-            nx::Log("frame %d: %.1f fps, %.2f ms per frame (game + render), %.0f draws per frame", f,
-                    framesThisSecond / s, Seconds(frameTicks) * 1000.0 / std::max(framesThisSecond, 1u),
-                    double(device.draws() - drawsAtSecond) / std::max(framesThisSecond, 1u));
+            const nx::AudioStats a = nx::GetAudioStats();
+            nx::Log("frame %d: %.1f fps, %.2f ms per frame (game + render), %.0f draws per frame; audio mix %.2f ms "
+                    "(max %.2f, load %.0f%%), %u underruns",
+                    f, framesThisSecond / s, Seconds(frameTicks) * 1000.0 / std::max(framesThisSecond, 1u),
+                    double(device.draws() - drawsAtSecond) / std::max(framesThisSecond, 1u), a.mixMs, a.mixMaxMs,
+                    a.load * 100.0, a.underruns);
             second = t1, frameTicks = 0, framesThisSecond = 0, drawsAtSecond = device.draws();
         }
     }
     device.WaitIdle();
     LogMemory("end");
+    if (autotest.RecordSeconds()) nx::AudioRecordSave(std::string(nx::kHomeDir) + "/audio.wav");
     // (a scripted run that ended with the dev loop on: wait for the next build instead of quitting to the menu,
     // so the next test needs nobody at the Switch)
     if (autotest.Quit(u32(f)) && !nx::DevLoopPending()) {

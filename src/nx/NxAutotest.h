@@ -8,6 +8,7 @@
 //   switch <frame> <button> [<n>]   hold a Switch button (A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT) for n
 //                                   frames (default 6): the port's own keys (the trainer), not the game's pad
 //   quit <frame>                    the game quits (the log and the screenshots are complete)
+//   record <seconds>                the sound output's first <seconds> from the start to audio.wav (NxAudio.h)
 // Lines starting with # are comments.
 //
 // The same script can come as a program argument (tools/deploy.sh --autotest, sent with the build: no file copy
@@ -33,6 +34,7 @@ public:
     std::string Screenshot(u32 frame) const;
     u64 RawInput(u32 frame) const;                    // (HidNpadButton_* bits)
     bool Quit(u32 frame) const { return active_ && quit_ && frame >= quitFrame_; }
+    u32 RecordSeconds() const { return recordSeconds_; }   // (0: none)
 
 private:
     struct Press {
@@ -40,7 +42,7 @@ private:
         input::GamepadState state;
     };
     bool active_ = false, quit_ = false;
-    u32 quitFrame_ = 0, shotEvery_ = 0;
+    u32 quitFrame_ = 0, shotEvery_ = 0, recordSeconds_ = 0;
     std::vector<u32> shots_;
     std::vector<Press> presses_;
     struct RawPress {

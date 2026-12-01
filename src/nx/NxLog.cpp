@@ -3,6 +3,9 @@
 
 #include "nx/NxLauncher.h"
 
+#include <sys/socket.h>
+#include <sys/time.h>
+
 #include <cstdio>
 #include <mutex>
 
@@ -13,6 +16,8 @@ std::FILE* file = nullptr;
 std::mutex lock;                                  // (the audio and movie threads log too, from M4)
 std::vector<std::string> tail;
 constexpr size_t kTail = 16;
+int stdoutSocket = -1;
+bool stdoutLost = false;
 
 }  // namespace
 
@@ -24,6 +29,14 @@ std::vector<std::string> LogTail() {
 void LogOpen() {
     std::lock_guard<std::mutex> g(lock);
     if (!file) file = std::fopen((std::string(kHomeDir) + "/log.txt").c_str(), "w");
+}
+
+void LogSetStdoutSocket(int fd) {
+    std::lock_guard<std::mutex> g(lock);
+    stdoutSocket = fd;
+    if (fd < 0) return;
+    timeval timeout{2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
 }
 
 void LogClose() {
@@ -42,15 +55,20 @@ void LogV(const char* fmt, std::va_list args) {
     va_end(line);
     if (tail.size() == kTail) tail.erase(tail.begin());
     tail.emplace_back(text);
-    std::vprintf(fmt, args);
-    std::fputc('\n', stdout);
-    std::fflush(stdout);
-    if (file) {
+    if (file) {                                   // (the file first: it has the line even if stdout fails)
         std::vfprintf(file, fmt, copy);
         std::fputc('\n', file);
         std::fflush(file);
     }
     va_end(copy);
+    if (stdoutLost) return;
+    std::vprintf(fmt, args);
+    std::fputc('\n', stdout);
+    if (std::fflush(stdout) != 0 || std::ferror(stdout)) {
+        stdoutLost = true;                        // (shut: every later write, the game's stderr too, fails at once)
+        if (stdoutSocket >= 0) shutdown(stdoutSocket, SHUT_RDWR);
+        if (file) std::fputs("(stdout over nxlink lost: log.txt only from here)\n", file), std::fflush(file);
+    }
 }
 
 void Log(const char* fmt, ...) {

@@ -159,6 +159,7 @@ add_library(fut_nx STATIC
     src/nx/NxGamepads.cpp
     src/nx/NxAutotest.cpp
     src/nx/NxTrainer.cpp
+    src/nx/NxAudio.cpp
     src/nx/DkDevice.cpp
     ${FUT_KEPT_SOURCES}
 )

@@ -8,6 +8,7 @@
 #include "game/level/LevelData.h"
 #include "game/object/Character.h"
 #include "nx/DkDevice.h"
+#include "nx/NxAudio.h"
 #include "nx/NxGamepads.h"
 #include "nx/NxLauncher.h"
 #include "nx/NxLog.h"
@@ -201,12 +202,17 @@ void Trainer::Draw() {
 }
 
 void Trainer::DrawPerf() {
-    char a[128], b[128];
+    char a[128], b[192];
     std::snprintf(a, sizeof a, "%5.1f fps  frame %5.2f ms  game %5.2f ms  gpu %5.2f ms  draws %u", fps_,
                   frameTime_ * 1000.0, gameTime_ * 1000.0, device_.GpuMilliseconds(), draws_);
     const struct mallinfo mi = mallinfo();
-    std::snprintf(b, sizeof b, "heap %zu MB  gpu images %llu MB%s%s", size_t(mi.uordblks) >> 20,
-                  (unsigned long long)(device_.ImageBytes() >> 20), paused_ ? "  PAUSED (ZR: step)" : "",
+    const AudioStats au = GetAudioStats();
+    char audio[64] = "";
+    if (au.running)
+        std::snprintf(audio, sizeof audio, "  audio %.1f ms (%.0f%%) %u underruns", au.mixMs, au.load * 100.0,
+                      au.underruns);
+    std::snprintf(b, sizeof b, "heap %zu MB  gpu images %llu MB%s%s%s", size_t(mi.uordblks) >> 20,
+                  (unsigned long long)(device_.ImageBytes() >> 20), audio, paused_ ? "  PAUSED (ZR: step)" : "",
                   speed_ ? (std::string("  speed ") + kSpeedNames[speed_]).c_str() : "");
     const f32 w = f32(std::max(std::strlen(a), std::strlen(b))) * 8 + 16;
     device_.OverlayRect(8, 8, w, 44, 0x000000B0);

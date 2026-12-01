@@ -31,6 +31,7 @@ constexpr u32 kChunk = 16 * 1024;                 // (ZLIB_CHUNK: nxlink's large
 std::thread worker;
 std::atomic<bool> stop{false};
 std::atomic<bool> pending{false};
+std::string receivedPath;                         // (set before `pending`: the .nro to replace by its .part)
 
 bool RecvAll(int fd, void* out, size_t size) {
     auto* p = static_cast<u8*>(out);
@@ -111,8 +112,10 @@ bool Receive(int fd, const sockaddr_in& remote) {
         std::remove(part.c_str());
         return false;
     }
-    std::remove(path.c_str());                    // (FAT: rename does not replace)
-    if (std::rename(part.c_str(), path.c_str()) != 0 || !SendInt(fd, 0)) return false;
+    if (!SendInt(fd, 0)) {
+        std::remove(part.c_str());
+        return false;
+    }
 
     // the command line: the .nro's own path first, nxlink's arguments, then the host for nxlinkStdio, as hbmenu's
     // launcher passes them (libnx runtime/nxlink.c reads the last argument "%08x_NXLINK_")
@@ -137,6 +140,7 @@ bool Receive(int fd, const sockaddr_in& remote) {
         return false;
     }
     Log("devloop: next load %s", args.c_str());
+    receivedPath = path;                          // (replaced by DevLoopInstall, once the app's romfs is closed)
     return true;
 }
 
@@ -206,5 +210,16 @@ void DevLoopStop() {
 }
 
 bool DevLoopPending() { return pending; }
+
+bool DevLoopInstall() {
+    if (!pending) return false;
+    const std::string part = receivedPath + ".part";
+    std::remove(receivedPath.c_str());            // (FAT: rename does not replace)
+    if (std::rename(part.c_str(), receivedPath.c_str()) != 0) {
+        Log("devloop: %s not replaced by its .part (still open?)", receivedPath.c_str());
+        return false;
+    }
+    return true;
+}
 
 }  // namespace fut::nx

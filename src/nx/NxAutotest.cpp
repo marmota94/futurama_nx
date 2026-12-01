@@ -41,6 +41,8 @@ void Autotest::LoadText(const std::string& script) {
             shots_.push_back(a);
         } else if (!std::strcmp(cmd, "shot_every") && std::sscanf(line, "%*s %u", &a) == 1) {
             shotEvery_ = a;
+        } else if (!std::strcmp(cmd, "record") && std::sscanf(line, "%*s %u", &a) == 1) {
+            recordSeconds_ = a;
         } else if (!std::strcmp(cmd, "quit") && std::sscanf(line, "%*s %u", &a) == 1) {
             quit_ = true, quitFrame_ = a;
         } else if (!std::strcmp(cmd, "press") && std::sscanf(line, "%*s %u %31s %u", &a, arg, &c) >= 2) {
@@ -76,9 +78,10 @@ void Autotest::LoadText(const std::string& script) {
         }
     }
     // a script always ends: without a quit line (or with one lost), 20000 frames (about 15 min at 20 fps) - a
-    // scripted run is unattended, and a run that never quits keeps the Switch from everyone else
-    constexpr u32 kMaxFrames = 20000;
-    if (!quit_ || quitFrame_ > kMaxFrames) {
+    // scripted run is unattended, and a run that never quits keeps the Switch from everyone else. An explicit quit
+    // may go up to 120000 frames (about 33 min at 60 fps: the soak tests).
+    constexpr u32 kMaxFrames = 20000, kMaxQuit = 120000;
+    if (!quit_ || quitFrame_ > kMaxQuit) {
         Log("autotest: quit %s, capped at frame %u", quit_ ? "too late" : "missing", kMaxFrames);
         quit_ = true, quitFrame_ = kMaxFrames;
     }

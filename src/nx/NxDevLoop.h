@@ -21,5 +21,9 @@ void DevLoopStart();                              // (after socketInitialize; no
 void DevLoopStop();
 // True once a build was received and set as the next load: the app should quit now.
 bool DevLoopPending();
+// After DevLoopStop and romfsExit: the received build (kept as <name>.part) replaces the running one. The running
+// .nro cannot be deleted while its romfs is mounted (the file is open). False if nothing was received or the
+// replace failed (logged).
+bool DevLoopInstall();
 
 }  // namespace fut::nx
