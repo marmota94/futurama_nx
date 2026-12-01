@@ -353,6 +353,23 @@ the edges, movies and 4:3 art pillarboxed. On the Switch:
 
 Done when: all worlds checked at 16:9, HUD and menus correct, 4:3 output unchanged.
 
+Carried over from M5 (open, 2026-12-01):
+
+4. Docked on the Switch: the code is in (M5: the 1920 x 1080 swap chain on the operation-mode change, render scale
+   auto 2x) but was never run docked. Check the handheld / docked switch both ways while playing, then a full
+   autotest `bench` tour docked: 60 fps with no missed frame, GPU time against the 16.6 ms budget (at 16:9 the canvas
+   is 854 x 480, so 2x is 1708 x 960), overlay readable. With the dock, tools/deploy.sh needs nobody at the Switch
+   as before (the dev loop).
+5. The image compared with the PC build: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only
+   by eye in four screenshots (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Screenshots of one level per
+   world against the PC build at the same spots.
+6. Heap: every full M5 tour ends at 553-555 MB (155 MB after App::Init), M4's 30-minute soak at 633 MB. Find what
+   holds it (a leak, or caches the original keeps too) before the memory gets short: a long soak logging
+   mallinfo per level load.
+7. Long frames left at transitions: a level load, a respawn and the first frame after a skipped movie take
+   0.2-0.7 s (App::Frame then catches up with up to 5 steps). Compare with the PC build; if they are the SD card's
+   reads, a read-ahead (M2 item 1).
+
 ### 4.1 Tools
 
 | Tool | Use here |
