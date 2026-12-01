@@ -349,8 +349,7 @@ canvas at 640 (`app/nx/NxMain.cpp`, `ni::ScreenCanvas::width = 640`) and has no 
 
 Done when: all worlds checked at 16:9, HUD and menus correct, 4:3 output unchanged.
 
-State (2026-12-01): **widescreen done handheld; the docked run and the front end's menus are left** (B 7, C 12).
-Measured with nobody at the Switch:
+State (2026-12-01): **done handheld; the docked run is left** (C 12). Measured with nobody at the Switch:
 
 - 16:9 in the code (A 1-6): `src/nx/NxConfig.h` reads / writes `config.ini` (`aspect`, default 16:9; the launch
   argument `aspect=` wins, `tools/deploy.sh --aspect`); NxMain sizes the canvas from it as GameMain does (854 x 480;
@@ -363,6 +362,12 @@ Measured with nobody at the Switch:
   screenshots each (`shots/w<width>_code<NN>[b].tga`). At 16:9 every level fills the screen, the HUD groups sit at the
   edges, the level intro movie is pillarboxed; no world edge shows at any level's start. (Each warp's first shot
   caught the health cheat's blue flash, in M5's build too: the tour's cheats now stop 2 s before it.)
+- Front end at 16:9 (B 7): splashes, the intro movies and the language menu centred with black beside them; the
+  main menu scene, its options panel and the pause menu's dimmer across the whole screen; the trainer at 1280 x 720.
+  The trainer's aspect entry written and read back (16:9 to 4:3 and back, each taking effect at the next start).
+  Movies played and skipped with the heap fix in. Found: the language menu's side bands showed old texels, because a
+  new render target's memory can now be a freed texture's and the game never draws there; DkDevice clears every
+  new colour target to black.
 - 4:3 unchanged (B 10): the same tour at 4:3 with this build and with the M5 build (HEAD plus only the tour command):
   8 of 44 shot pairs are identical to the pixel; 35 differ in at most 3% of the pixels (1% but for 1-6's animated
   turret view: the game runs on the real clock, so animations are a few frames apart), one by a movie frame.

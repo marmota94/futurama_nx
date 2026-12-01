@@ -4,7 +4,7 @@ A Nintendo Switch (homebrew, `.nro`) port of **Futurama (Xbox, 2003)**, built on
 [hiburn8/futurama-the-game-the-recomp](https://github.com/hiburn8/futurama-the-game-the-recomp), a full C++
 decompilation of the original Xbox game (CC0).
 
-Status: **M6 in progress (widescreen done handheld)**. The game boots on the Switch and every level loads and plays
+Status: **M6 done handheld (docked check left)**. The game boots on the Switch and every level loads and plays
 at 60 fps handheld at stock clocks, at 16:9 (854 x 480, Hor+, the HUD at the screen's edges) or 4:3, drawn by the
 deko3d backend, with sound through audout (music, SFX, speech, movie audio). The trainer overlay (hold - and press R)
 has cheats, level select, the aspect and the perf overlay. Docked 1080p is written, to be checked on the Switch. See

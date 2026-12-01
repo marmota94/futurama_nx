@@ -849,6 +849,15 @@ bool DkDevice::Impl::MakeTarget(const Resource* key, bool depth, Target& t) {
                t.physicalWidth, t.physicalHeight, 1);
     if (!AllocImage(t.image, layout, &t.mem)) return false;
     t.imageId = NewImageDescriptor(t.image);
+    // (cleared to black: the memory may be a freed texture's, and the game never draws into the 16:9 canvas's side
+    // bands on some screens - the language menu showed old texels there. Every caller binds its own target and sets
+    // its viewport after this; `t` is the caller's stack object, so nothing stays bound to it)
+    Begin();
+    boundColor = boundDepth = nullptr;
+    BindTarget(&t, nullptr);
+    SetViewport(0, 0, f32(t.physicalWidth), f32(t.physicalHeight), 0, 1, t.physicalWidth, t.physicalHeight);
+    dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0, 0, 0, 0);
+    boundColor = boundDepth = nullptr;
     return true;
 }
 
