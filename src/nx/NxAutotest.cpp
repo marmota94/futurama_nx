@@ -54,6 +54,8 @@ void Autotest::LoadText(const std::string& script) {
         } else if (unsigned first = 0, last = 21; !std::strcmp(cmd, "tour") &&
                    std::sscanf(line, "%*s %u %u %u %u", &a, &c, &first, &last) >= 2) {
             Tour(a, c, first, last);
+        } else if (!std::strcmp(cmd, "dspbench")) {
+            dspBench_ = true;
         } else if (!std::strcmp(cmd, "skipmovie") && std::sscanf(line, "%*s %u", &a) == 1) {
             actions_.push_back({a, cmd, 0});
         } else if (!std::strcmp(cmd, "quit") && std::sscanf(line, "%*s %u", &a) == 1) {

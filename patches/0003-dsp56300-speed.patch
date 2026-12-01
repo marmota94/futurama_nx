@@ -1,0 +1,814 @@
+diff --git a/src/audio/dsp/Dsp56300.cpp b/src/audio/dsp/Dsp56300.cpp
+--- a/src/audio/dsp/Dsp56300.cpp
++++ b/src/audio/dsp/Dsp56300.cpp
+@@ -38,8 +38,10 @@
+ }  // namespace
+ 
+ Dsp56300::Dsp56300(u32 xWords, u32 yWords, u32 pWords, Peripherals* periph)
+-    : x_(xWords, 0), y_(yWords, 0), p_(pWords, 0), decoded_(pWords), periph_(periph) {
+-    outside_.op = Op::Unsupported, outside_.exec = &ExecNonParallel;
++    : x_(xWords, 0), y_(yWords, 0), p_(pWords, 0), decoded_(pWords), pWords_(pWords), periph_(periph) {
++    outside_.op = Op::Unsupported, outside_.exec = &ExecNonParallel, outside_.thread = &Thread<&ExecNonParallel>;
++    mem_[kX] = x_.data(), memWords_[kX] = xWords;
++    mem_[kY] = y_.data(), memWords_[kY] = yWords;
+     for (u32 code = 0; code < 64; ++code) plain_[code] = PlainReg(code);
+     Reset();
+ }
+@@ -49,6 +51,7 @@
+     a = b = 0;
+     for (u32 i = 0; i < 8; ++i) r[i] = 0, n[i] = 0, m[i] = kMask24;   // M reset: linear addressing
+     sr = 0xC00300;                               // reset SR: CP = 3, I = 3
++    ccrPending_ = false;
+     omr = la = lc = sp = 0;
+     pc = 0;
+ }
+@@ -69,7 +72,12 @@
+ // ---- memory ------------------------------------------------------------------------------------------------------
+ u32 Dsp56300::ReadSlow(Space s, u32 addr) {
+     if (s == kX) {
+-        if (addr >= 0xFFFF80) return periph_ ? periph_->PeripheralRead(addr) & kMask24 : 0;
++        if (addr >= 0xFFFF80) {
++            peripheralAccess_ = true;
++            pc = curPc_;                         // (the threaded run keeps the PC in registers)
++            MaterializeCcr();
++            return periph_ ? periph_->PeripheralRead(addr) & kMask24 : 0;
++        }
+         if (addr - viewBase_ < viewSize_) return x_[viewTarget_ + (addr - viewBase_)];
+     } else if (s == kP) {
+         if (addr < p_.size()) return p_[addr];
+@@ -81,6 +89,9 @@
+ void Dsp56300::WriteSlow(Space s, u32 addr, u32 value) {
+     if (s == kX) {
+         if (addr >= 0xFFFF80) {
++            peripheralAccess_ = true;
++            pc = curPc_;                         // (the threaded run keeps the PC in registers)
++            MaterializeCcr();
+             if (periph_) periph_->PeripheralWrite(addr, value);
+             return;
+         }
+@@ -100,9 +111,10 @@
+ void Dsp56300::WriteP(u32 addr, u32 value) {
+     if (addr >= p_.size()) return;
+     p_[addr] = value & kMask24;
++    ++pEpoch_, peripheralAccess_ = true;
+     // every instruction that covers this word decodes again (instructions are at most 2 words)
+-    decoded_[addr].exec = nullptr;
+-    if (addr >= 1) decoded_[addr - 1].exec = nullptr;
++    decoded_[addr].exec = nullptr, decoded_[addr].thread = nullptr;
++    if (addr >= 1) decoded_[addr - 1].exec = nullptr, decoded_[addr - 1].thread = nullptr;
+ }
+ 
+ // ---- registers -----------------------------------------------------------------------------------------------------
+@@ -111,12 +123,9 @@
+ }
+ 
+ DSP_INLINE u32 Dsp56300::IntegerShift() const {
+-    switch ((sr >> 10) & 3) {                    // S1:S0
+-    case 0: return 47;                           // no scaling: integer part bits 55..47
+-    case 1: return 48;                           // scale down
+-    case 2: return 46;                           // scale up (effects 6 / 7: ori #$8,mr .. andi #$f7,mr)
+-    default: return 47;                          // reserved (the GP program never selects it)
+-    }
++    // S1:S0 = 0 no scaling: integer part bits 55..47; 1 scale down: 48; 2 scale up (effects 6 / 7: ori #$8,mr ..
++    // andi #$f7,mr): 46; 3 reserved (the GP program never selects it): 47
++    return (0x2F2E302Fu >> (8 * ((sr >> 10) & 3))) & 0xFF;
+ }
+ 
+ u32 Dsp56300::ReadReg(u32 code) {
+@@ -132,18 +141,11 @@
+     case kA1: return static_cast<u32>(a >> 24) & kMask24;
+     case kB1: return static_cast<u32>(b >> 24) & kMask24;
+     case kA:
+-    case kB: {
++    case kB:
+         // data shifter + limiter: bits k..k-23 when the integer part (bits 55..k) is a sign extension, else the
+         // largest value of the accumulator's sign (and L is set)
+-        if ((sr >> 10 & 3) == 3) Fault("reserved scaling mode");
+-        const u64 v = code == kA ? a : b;
+-        const u32 k = IntegerShift();
+-        const u64 top = v >> k;
+-        if (top == 0 || top == (u64(1) << (56 - k)) - 1) return static_cast<u32>(v >> (k - 23)) & kMask24;
+-        sr |= kL;
+-        return (v >> 55) ? 0x800000u : 0x7FFFFFu;
+-    }
+-    case kSR: return sr;
++        return LimitedAcc(code == kA ? a : b);
++    case kSR: MaterializeCcr(); return sr;
+     case kOMR: return omr;
+     case kLA: return la;
+     case kLC: return lc;
+@@ -171,7 +173,7 @@
+     case kB1: b = (b & ~(u64(kMask24) << 24)) | (u64(v) << 24); return;
+     case kA: a = Acc24(v); return;
+     case kB: b = Acc24(v); return;
+-    case kSR: sr = v; return;
++    case kSR: sr = v, ccrPending_ = false; return;
+     case kOMR: omr = v; return;
+     case kLA: la = v; return;
+     case kLC: lc = v; return;
+@@ -190,19 +192,17 @@
+ }
+ 
+ DSP_INLINE u32 Dsp56300::EffectiveAddress(const MemOp& o) {
++    // (Rn)-Nn (Rn)+Nn (Rn)- (Rn)+ (Rn) (Rn+Nn) -(Rn) absolute, from PrepareAddress's fields without a branch on the
++    // mode; Offset's linear arithmetic, its fault on a non-linear Mn
+     const u32 i = o.ear;
+-    switch (o.mode) {
+-    case 0: { const u32 ad = r[i]; r[i] = Offset(i, -Sext24(n[i])); return ad; }   // (Rn)-Nn
+-    case 1: { const u32 ad = r[i]; r[i] = Offset(i, Sext24(n[i])); return ad; }    // (Rn)+Nn
+-    case 2: { const u32 ad = r[i]; r[i] = Offset(i, -1); return ad; }              // (Rn)-
+-    case 3: { const u32 ad = r[i]; r[i] = Offset(i, 1); return ad; }               // (Rn)+
+-    case 4: return r[i];                                                           // (Rn)
+-    case 5: return Offset(i, Sext24(n[i]));                                        // (Rn+Nn)
+-    case 7: r[i] = Offset(i, -1); return r[i];                                     // -(Rn)
+-    case kAbs:
+-    case kShort: return o.addr;
+-    default: Fault("effective address mode %u", o.mode); return 0;
++    const u32 rv = r[i];
++    const u32 nr = static_cast<u32>(static_cast<s32>(rv) + o.inc + o.nMul * Sext24(n[i])) & kMask24;
++    if (o.bad | (o.checkM & (m[i] != kMask24))) [[unlikely]] {
++        AddressFault(o);
++        if (o.bad) return 0;
+     }
++    r[i] = o.writeBack ? nr : rv;
++    return o.absolute ? o.addr : o.preAddr ? nr : rv;
+ }
+ 
+ // ---- data ALU -----------------------------------------------------------------------------------------------------
+@@ -212,11 +212,27 @@
+     case kB: return b;
+     case kSrcX48: return static_cast<u64>(static_cast<s64>((u64(x1) << 40) | (u64(x0) << 16)) >> 8) & kMask56;
+     case kSrcY48: return static_cast<u64>(static_cast<s64>((u64(y1) << 40) | (u64(y0) << 16)) >> 8) & kMask56;
+-    default: return Acc24(ReadReg(code));
++    default:
++        if (const u32* p = plain_[code]) return Acc24(*p);
++        return Acc24(ReadReg(code));
+     }
+ }
+ 
+ DSP_INLINE void Dsp56300::Flags56(u64 res, bool v, bool setC, bool c) {
++    // V, L (sticky overflow) and C now; N Z E U from `res` when the CCR is read (MaterializeCcrSlow)
++    u32 f = v ? kV | kL : 0;
++    u32 mask = kV;
++    if (setC) {
++        mask |= kC;
++        if (c) f |= kC;
++    }
++    sr = (sr & ~mask) | f;
++    ccrResult_ = res, ccrPending_ = true;
++}
++
++void Dsp56300::MaterializeCcrSlow() {
++    // (the scaling bits cannot have changed since the Flags56: every SR write materializes first)
++    const u64 res = ccrResult_;
+     const u32 k = IntegerShift();
+     u32 f = 0;
+     if (res >> 55) f |= kN;
+@@ -224,13 +240,8 @@
+     const u64 top = res >> k;
+     if (top != 0 && top != (u64(1) << (56 - k)) - 1) f |= kE;      // extension in use
+     if (((res >> k) & 1) == ((res >> (k - 1)) & 1)) f |= kU;        // unnormalized
+-    if (v) f |= kV | kL;                                            // L: sticky overflow
+-    u32 mask = kN | kZ | kE | kU | kV;
+-    if (setC) {
+-        mask |= kC;
+-        if (c) f |= kC;
+-    }
+-    sr = (sr & ~mask) | f;
++    sr = (sr & ~(kN | kZ | kE | kU)) | f;
++    ccrPending_ = false;
+ }
+ 
+ DSP_INLINE u64 Dsp56300::Saturate(u64 res, bool& v) const {
+@@ -261,7 +272,8 @@
+     return res;
+ }
+ 
+-DSP_INLINE bool Dsp56300::Condition(u32 cc) const {
++DSP_INLINE bool Dsp56300::Condition(u32 cc) {
++    MaterializeCcr();
+     const bool C = sr & kC, V = sr & kV, Z = sr & kZ, N = sr & kN, U = sr & kU, E = sr & kE, L = sr & kL;
+     switch (cc & 15) {
+     case 0: return !C;                           // cc (hs)
+@@ -319,6 +331,7 @@
+     case Alu::Clr:
+         D = 0;
+         sr = (sr & ~(kN | kE | kV)) | kZ | kU;
++        ccrPending_ = false;
+         return;
+     case Alu::Tst: Flags56(D, false, true, false); return;
+     case Alu::Abs:
+@@ -369,6 +382,7 @@
+     case Alu::Or:
+     case Alu::Eor: {
+         const u32 s = ReadReg(d.src);
++        MaterializeCcr();                        // (E U are kept)
+         const u32 d1 = static_cast<u32>(D >> 24) & kMask24;
+         const u32 res = A == Alu::And ? d1 & s : A == Alu::Or ? d1 | s : d1 ^ s;
+         D = (D & ~(u64(kMask24) << 24)) | (u64(res) << 24);
+@@ -675,16 +689,52 @@
+     return table[static_cast<std::size_t>(mv) * kAlus + static_cast<std::size_t>(alu)];
+ }
+ 
++Dsp56300::Threaded Dsp56300::ParallelThreaded(Move mv, Alu alu) {
++    constexpr std::size_t kAlus = static_cast<std::size_t>(Alu::Count);
++    static constexpr auto table = []<std::size_t... I>(std::index_sequence<I...>) {
++        return std::array<Threaded, sizeof...(I)>{
++            &Thread<&ExecParallel<static_cast<Move>(I / kAlus), static_cast<Alu>(I % kAlus)>>...};
++    }(std::make_index_sequence<static_cast<std::size_t>(Move::Count) * kAlus>{});
++    return table[static_cast<std::size_t>(mv) * kAlus + static_cast<std::size_t>(alu)];
++}
++
++void Dsp56300::PrepareAddress(MemOp& o) {
++    o.inc = o.nMul = 0, o.preAddr = o.writeBack = o.checkM = o.absolute = o.bad = 0;
++    switch (o.mode) {
++    case 0: o.nMul = -1, o.writeBack = o.checkM = 1; break;          // (Rn)-Nn
++    case 1: o.nMul = 1, o.writeBack = o.checkM = 1; break;           // (Rn)+Nn
++    case 2: o.inc = -1, o.writeBack = o.checkM = 1; break;           // (Rn)-
++    case 3: o.inc = 1, o.writeBack = o.checkM = 1; break;            // (Rn)+
++    case 4: break;                                                   // (Rn)
++    case 5: o.nMul = 1, o.preAddr = o.checkM = 1; break;             // (Rn+Nn)
++    case 7: o.inc = -1, o.preAddr = o.writeBack = o.checkM = 1; break;   // -(Rn)
++    case kAbs:
++    case kShort: o.absolute = 1; break;
++    default: o.bad = 1; break;
++    }
++    if (o.absolute || o.bad) o.ear = 0;          // (Rn is read but not used)
++}
++
++void Dsp56300::AddressFault(const MemOp& o) {
++    if (o.bad) Fault("effective address mode %u", o.mode);
++    else Fault("address modifier M%u = %06X (modulo / bit-reverse not modelled)", o.ear, m[o.ear]);
++}
++
+ void Dsp56300::Resolve(Insn& d) {
+-    if (d.op == Op::Parallel) {
++    PrepareAddress(d.m0);
++    PrepareAddress(d.m1);
++    if (MoveHandlers(d, d.exec, d.thread)) {
++    } else if (d.op == Op::Parallel) {
+         d.exec = ParallelHandler(d.move, d.alu);
++        d.thread = ParallelThreaded(d.move, d.alu);
+     } else {
+         d.exec = d.op == Op::MoveDisp ? &ExecMoveDisp : &ExecNonParallel;
++        d.thread = d.op == Op::MoveDisp ? &Thread<&ExecMoveDisp> : &Thread<&ExecNonParallel>;
+     }
+ }
+ 
+ DSP_INLINE const Dsp56300::Insn& Dsp56300::Fetch(u32 addr) {
+-    if (addr >= p_.size()) return outside_;
++    if (addr >= pWords_) return outside_;
+     Insn& d = decoded_[addr];
+     if (!d.exec) {
+         Decode(addr, d);
+@@ -709,65 +759,189 @@
+     --sp;
+ }
+ 
+-namespace {
+-// A parallel move's destination, written after the data ALU operation.
+-struct MoveDest {
+-    u32* plain;                                  // a plain 24-bit register, or
+-    u8 reg;                                      // another register (0: memory)
+-    u8 space;
+-    u32 addr, value;
+-};
+-}  // namespace
+-
+-DSP_INLINE void Dsp56300::MoveOperand(const MemOp& o, void* out) {
+-    MoveDest& dst = *static_cast<MoveDest*>(out);
++// A parallel memory move in two halves around the data ALU operation: the source value and the effective address
++// (with the register values at the start of the instruction), then the destination write.
++DSP_INLINE void Dsp56300::MoveSource(const MemOp& o, u32& value, u32& addr) {
+     if (o.toReg) {
+-        const u32 v = o.mode == kImm ? o.addr : Read(static_cast<Space>(o.space), EffectiveAddress(o));
+-        dst = {plain_[o.reg], o.reg, 0, 0, v};
++        value = o.mode == kImm ? o.addr : Read(static_cast<Space>(o.space), EffectiveAddress(o));
+     } else {
+-        const u32 ad = EffectiveAddress(o);
++        addr = EffectiveAddress(o);
+         const u32* p = plain_[o.reg];
+-        dst = {nullptr, 0, o.space, ad, p ? *p : ReadReg(o.reg)};
++        value = p ? *p : ReadReg(o.reg);
+     }
+ }
+ 
++DSP_INLINE void Dsp56300::MoveFinish(const MemOp& o, u32 value, u32 addr) {
++    if (o.toReg) WriteDest(o.reg, value);
++    else Write(static_cast<Space>(o.space), addr, value);
++}
++
++// A register destination (register code 0 is no register: X:0, as the generic form always did)
++DSP_INLINE void Dsp56300::WriteDest(u32 reg, u32 value) {
++    if (u32* p = plain_[reg]) *p = value & kMask24;
++    else if (reg) WriteReg(reg, value);
++    else Write(kX, 0, value);
++}
++
+ template <Dsp56300::Move M, Dsp56300::Alu A>
+ void Dsp56300::ExecParallel(Dsp56300& c, const Insn& d, u32, u32&) {
+     // sources and effective addresses first (with the register values at the start of the instruction), then the
+     // data ALU operation, then the destinations
+-    MoveDest dest[2];
+-    u32 count = 0;
+-    if constexpr (M == Move::Mem || M == Move::MemMem) {
+-        c.MoveOperand(d.m0, &dest[count++]);
+-        if constexpr (M == Move::MemMem) c.MoveOperand(d.m1, &dest[count++]);
+-    }
+-    if constexpr (M == Move::Imm8) {
++    if constexpr (M == Move::Mem) {
++        u32 v = 0, ad = 0;
++        c.MoveSource(d.m0, v, ad);
++        c.AluOp<A>(d);
++        c.MoveFinish(d.m0, v, ad);
++    } else if constexpr (M == Move::MemMem) {
++        u32 v0 = 0, a0 = 0, v1 = 0, a1 = 0;
++        c.MoveSource(d.m0, v0, a0);
++        c.MoveSource(d.m1, v1, a1);
++        c.AluOp<A>(d);
++        c.MoveFinish(d.m0, v0, a0);
++        c.MoveFinish(d.m1, v1, a1);
++    } else if constexpr (M == Move::Imm8) {
+         // #xx: a fraction (MSB-aligned) for X0..Y1 / A / B, an integer (right-aligned) for the others
+         const bool frac = (d.r2 >= kX0 && d.r2 <= kY1) || d.r2 == kA || d.r2 == kB;
+-        dest[count++] = {nullptr, d.r2, 0, 0, frac ? (d.imm << 16) & kMask24 : d.imm};
++        c.AluOp<A>(d);
++        c.WriteDest(d.r2, frac ? (d.imm << 16) & kMask24 : d.imm);
+     } else if constexpr (M == Move::Reg) {
+-        dest[count++] = {nullptr, d.r2, 0, 0, c.ReadReg(d.r1)};
++        const u32 v = c.ReadReg(d.r1);
++        c.AluOp<A>(d);
++        c.WriteDest(d.r2, v);
+     } else if constexpr (M == Move::Ifcc) {
+         if (c.Condition(d.cond)) {
+             const u32 saved = c.sr;
+             c.AluOp<A>(d);
+-            if (!d.ccrUpdate) c.sr = saved;      // IFcc leaves the CCR unchanged (IFcc.U updates it)
++            if (!d.ccrUpdate) c.sr = saved, c.ccrPending_ = false;   // IFcc leaves the CCR unchanged (IFcc.U updates it)
+         }
+-        return;
+     } else if constexpr (M == Move::Bad || M == Move::Count) {
+         c.Fault("parallel move not modelled");
+-        return;
+-    }
+-    if constexpr (M != Move::Ifcc && M != Move::Bad && M != Move::Count) {
++    } else {
+         c.AluOp<A>(d);
+-        for (u32 i = 0; i < count; ++i) {
+-            if (dest[i].plain) *dest[i].plain = dest[i].value & kMask24;
+-            else if (dest[i].reg) c.WriteReg(dest[i].reg, dest[i].value);
+-            else c.Write(static_cast<Space>(dest[i].space), dest[i].addr, dest[i].value);
++    }
++}
++
++// EffectiveAddress with the mode known: the same arithmetic and fault (Offset's on a non-linear Mn)
++template <u32 Mode>
++DSP_INLINE u32 Dsp56300::ModeAddress(const MemOp& o) {
++    if constexpr (Mode == kAbs || Mode == kShort) {
++        return o.addr;
++    } else {
++        const u32 i = o.ear;
++        const u32 rv = r[i];
++        if constexpr (Mode == 4) return rv;                                          // (Rn)
++        if (m[i] != kMask24) [[unlikely]] Fault("address modifier M%u = %06X (modulo / bit-reverse not modelled)", i, m[i]);
++        if constexpr (Mode == 0) { r[i] = static_cast<u32>(static_cast<s32>(rv) - Sext24(n[i])) & kMask24; return rv; }
++        if constexpr (Mode == 1) { r[i] = static_cast<u32>(static_cast<s32>(rv) + Sext24(n[i])) & kMask24; return rv; }
++        if constexpr (Mode == 2) { r[i] = (rv - 1) & kMask24; return rv; }
++        if constexpr (Mode == 3) { r[i] = (rv + 1) & kMask24; return rv; }
++        if constexpr (Mode == 5) return static_cast<u32>(static_cast<s32>(rv) + Sext24(n[i])) & kMask24;
++        if constexpr (Mode == 7) { r[i] = (rv - 1) & kMask24; return r[i]; }
++    }
++}
++
++DSP_INLINE u32 Dsp56300::LimitedAcc(u64 v) {
++    // (ReadReg's A / B case)
++    if ((sr >> 10 & 3) == 3) Fault("reserved scaling mode");
++    const u32 k = IntegerShift();
++    const u64 top = v >> k;
++    if (top == 0 || top == (u64(1) << (56 - k)) - 1) return static_cast<u32>(v >> (k - 23)) & kMask24;
++    sr |= kL;
++    return (v >> 55) ? 0x800000u : 0x7FFFFFu;
++}
++
++u32 Dsp56300::RegKind(u32 code) const {
++    return plain_[code] ? 1 : code == kA ? 2 : code == kB ? 3 : 0;
++}
++
++template <u32 Kind>
++DSP_INLINE u32 Dsp56300::KindRead(u32 code) {
++    if constexpr (Kind == 1) return *plain_[code];
++    else if constexpr (Kind == 2) return LimitedAcc(a);
++    else if constexpr (Kind == 3) return LimitedAcc(b);
++    else return ReadReg(code);
++}
++
++template <u32 Kind>
++DSP_INLINE void Dsp56300::KindWrite(u32 code, u32 v) {
++    if constexpr (Kind == 1) *plain_[code] = v & kMask24;
++    else if constexpr (Kind == 2) a = Acc24(v & kMask24);
++    else if constexpr (Kind == 3) b = Acc24(v & kMask24);
++    else WriteDest(code, v);
++}
++
++template <u32 S, u32 Mode, bool Load, u32 Kind>
++void Dsp56300::ExecMove(Dsp56300& c, const Insn& d, u32, u32&) {
++    // ExecParallel<Mem, None> for one form: the source (and address), then the destination
++    const MemOp& o = d.m0;
++    if constexpr (Load) {
++        u32 v;
++        if constexpr (Mode == kImm) {
++            v = o.addr;
++        } else {
++            const u32 ad = c.ModeAddress<Mode>(o) & kMask24;
++            v = ad < c.memWords_[S] ? c.mem_[S][ad] : c.ReadSlow(static_cast<Space>(S), ad);
+         }
++        c.KindWrite<Kind>(o.reg, v);
++    } else {
++        const u32 ad = c.ModeAddress<Mode>(o);
++        const u32 v = c.KindRead<Kind>(o.reg);
++        c.Write(static_cast<Space>(S), ad, v);
+     }
+ }
+ 
++template <u32 SrcKind, u32 DstKind>
++void Dsp56300::ExecRegMove(Dsp56300& c, const Insn& d, u32, u32&) {
++    // ExecParallel<Reg, None>
++    c.KindWrite<DstKind>(d.r2, c.KindRead<SrcKind>(d.r1));
++}
++
++template <u32 S, bool Load, u32 Kind>
++void Dsp56300::ExecMoveDispK(Dsp56300& c, const Insn& d, u32, u32&) {
++    // ExecMoveDisp for one form (WriteReg / ReadReg of the register: KindWrite / KindRead are the same for it)
++    const u32 ad = c.Offset(d.m0.ear, static_cast<s32>(d.imm));
++    if constexpr (Load) c.KindWrite<Kind>(d.m0.reg, c.Read(static_cast<Space>(S), ad));
++    else c.Write(static_cast<Space>(S), ad, c.KindRead<Kind>(d.m0.reg));
++}
++
++bool Dsp56300::MoveHandlers(const Insn& d, Handler& exec, Threaded& thread) const {
++    using HP = std::pair<Handler, Threaded>;
++    if (d.op == Op::Parallel && d.move == Move::Reg && d.alu == Alu::None) {
++        static constexpr auto regs = []<std::size_t... I>(std::index_sequence<I...>) {
++            return std::array<HP, sizeof...(I)>{HP{&ExecRegMove<I / 4, I % 4>, &Thread<&ExecRegMove<I / 4, I % 4>>}...};
++        }(std::make_index_sequence<16>{});
++        const HP& h = regs[RegKind(d.r1) * 4 + RegKind(d.r2)];
++        exec = h.first, thread = h.second;
++        return true;
++    }
++    if (d.op == Op::MoveDisp && d.m0.space <= kY) {
++        // (ExecMoveDisp writes with WriteReg, not WriteDest: the same for every register code but 0, kept generic)
++        if (d.m0.toReg && RegKind(d.m0.reg) == 0) return false;
++        static constexpr auto disp = []<std::size_t... I>(std::index_sequence<I...>) {
++            return std::array<HP, sizeof...(I)>{HP{&ExecMoveDispK<I / 8, (I / 4) % 2 == 1, I % 4>,
++                                                   &Thread<&ExecMoveDispK<I / 8, (I / 4) % 2 == 1, I % 4>>}...};
++        }(std::make_index_sequence<16>{});
++        const HP& h = disp[(d.m0.space * 2 + (d.m0.toReg ? 1 : 0)) * 4 + RegKind(d.m0.reg)];
++        exec = h.first, thread = h.second;
++        return true;
++    }
++    if (d.op != Op::Parallel || d.move != Move::Mem || d.alu != Alu::None || d.m0.space > kY) return false;
++    static constexpr u32 kModes[] = {0, 1, 2, 3, 4, 5, 7, kAbs, kImm, kShort};
++    constexpr u32 kM = sizeof kModes / sizeof kModes[0];
++    u32 mi = 0;
++    while (mi < kM && kModes[mi] != d.m0.mode) ++mi;
++    if (mi == kM || (d.m0.mode == kImm && !d.m0.toReg)) return false;
++    // index: ((space * kM + mode) * 2 + load) * 4 + kind
++    static constexpr auto table = []<std::size_t... I>(std::index_sequence<I...>) {
++        return std::array<HP, sizeof...(I)>{HP{
++            &ExecMove<I / (kM * 8), kModes[I / 8 % kM], (I / 4) % 2 == 1, I % 4>,
++            &Thread<&ExecMove<I / (kM * 8), kModes[I / 8 % kM], (I / 4) % 2 == 1, I % 4>>}...};
++    }(std::make_index_sequence<2 * kM * 8>{});
++    const HP& h = table[((d.m0.space * kM + mi) * 2 + (d.m0.toReg ? 1 : 0)) * 4 + RegKind(d.m0.reg)];
++    exec = h.first, thread = h.second;
++    return true;
++}
++
+ void Dsp56300::ExecNonParallel(Dsp56300& c, const Insn& d, u32 addr, u32& next) { c.Execute(d, addr, next); }
+ 
+ void Dsp56300::ExecMoveDisp(Dsp56300& c, const Insn& d, u32, u32&) {
+@@ -777,6 +951,61 @@
+     else c.Write(static_cast<Space>(d.m0.space), ad, c.ReadReg(d.m0.reg));
+ }
+ 
++// A DO body FusedLoop may run: one-word parallel instructions (no control flow, no REP) whose moves touch only the
++// data, address and accumulator registers (not SR / LA / LC / the stack, which the loop itself uses).
++bool Dsp56300::Fusable(const Insn& d) const {
++    if (d.op != Op::Parallel || d.len != 1 || d.move == Move::Bad || d.move == Move::Count || d.alu == Alu::Bad) return false;
++    auto plainOrAcc = [](u32 code) { return code >= kX0 && code <= 0x27; };
++    switch (d.move) {
++    case Move::Imm8: return plainOrAcc(d.r2);
++    case Move::Reg: return plainOrAcc(d.r1) && plainOrAcc(d.r2);
++    case Move::Mem: return plainOrAcc(d.m0.reg);
++    case Move::MemMem: return plainOrAcc(d.m0.reg) && plainOrAcc(d.m1.reg);
++    default: return true;
++    }
++}
++
++// The body of the DO just entered, run here instruction by instruction without the fetch / dispatch / loop test of
++// each step: the same handlers in the same order, the instruction count, curPc_, LC and the end-of-loop pops exactly
++// as StepAt / LoopCheck would leave them. It returns at any instruction boundary where the normal path must go on (a
++// peripheral access or a P write: a DMA may have changed the program; a fault; the instruction limit) with `next` the
++// address of the next instruction; false if the body is not fusable (nothing was run).
++bool Dsp56300::FusedLoop(const Insn& dor, u32& next) {
++    const u32 start = next, end = la;
++    // (a fault in the DO itself, or the limit reached by it: RunUntil stops before the body)
++    if (faulted_ || instructionCount > endCount_) return false;
++    if (end < start || end >= pWords_ || (stopPc_ >= start && stopPc_ <= end)) return false;
++    if (dor.fuse == 0 || dor.fuseEpoch != pEpoch_) {
++        bool ok = true;
++        for (u32 a = start; a <= end && ok; ++a) ok = Fusable(Fetch(a));
++        dor.fuse = ok ? 1 : 2, dor.fuseEpoch = pEpoch_;
++    }
++    if (dor.fuse != 1) return false;
++    const Insn* const body = &decoded_[start];
++    const u32 n = end - start;                   // (the last instruction's index)
++    peripheralAccess_ = false;
++    for (;;) {
++        for (u32 i = 0;; ++i) {
++            const u32 a = start + i;
++            curPc_ = a;
++            ++instructionCount;
++            u32 unused = a + 1;
++            body[i].exec(*this, body[i], a, unused);
++            if (i == n) break;
++            if (peripheralAccess_ | faulted_ | (instructionCount > endCount_)) [[unlikely]] {
++                next = a + 1;
++                return true;
++            }
++        }
++        u32 after = end + 1;
++        LoopCheck(end, after);                   // (the last instruction ran: LC down, or the loop's pops)
++        if (after != start || peripheralAccess_ | faulted_ | (instructionCount > endCount_)) {
++            next = after;
++            return true;
++        }
++    }
++}
++
+ void Dsp56300::LoopCheck(u32 lastWord, u32& next) {
+     // end of a DO / DOR body: the instruction whose last word is at LA ran without a taken branch
+     if (!(sr & kLF) || lastWord != la) return;
+@@ -803,6 +1032,7 @@
+     }
+     case Op::Jsr:
+     case Op::Bsr:
++        MaterializeCcr();
+         Push(next, sr);
+         next = d.target;
+         return;
+@@ -821,6 +1051,7 @@
+             D = res;
+             Flags56(res, v || sv, true, c);
+         } else {                                 // or / eor / and on A1 (A2 / A0 kept)
++            MaterializeCcr();                    // (E U are kept)
+             const u32 d1 = static_cast<u32>(D >> 24) & kMask24;
+             const u32 res = d.k == 2 ? d1 | d.imm : d.k == 3 ? d1 ^ d.imm : d1 & d.imm;
+             D = (D & ~(u64(kMask24) << 24)) | (u64(res & kMask24) << 24);
+@@ -860,10 +1091,12 @@
+         const u64 dv = Acc(d.dst) & kMask48;
+         const u64 sv = (d.src == kA || d.src == kB) ? Acc(d.src == kB) & kMask48 : u64(ReadReg(d.src)) << 24;
+         const u64 res = (dv - sv) & kMask48;
++        MaterializeCcr();                        // (E U are kept)
+         sr = (sr & ~(kC | kZ | kN | kV)) | (dv < sv ? kC : 0) | (res == 0 ? kZ : 0);
+         return;
+     }
+     case Op::AndOrSr: {
++        MaterializeCcr();
+         const u32 shift = d.r1 == 0 ? 8 : 0;     // EE: 0 mr (SR 15..8), 1 ccr (SR 7..0)
+         const u32 cur = (sr >> shift) & 0xFF;
+         const u32 nv = d.k ? cur | d.imm : cur & d.imm;
+@@ -887,9 +1120,11 @@
+         const u32 count = d.k ? ReadReg(d.r1) : d.imm;
+         if (count == 0) return Fault("DO with a count of 0 (SC-dependent, not modelled)");
+         Push(la, lc);
++        MaterializeCcr();
+         Push(next, sr);
+         la = d.target, lc = count;
+         sr |= kLF;
++        if (running_) FusedLoop(d, next);
+         return;
+     }
+     case Op::Rep: {
+@@ -944,30 +1179,78 @@
+     }
+ }
+ 
+-DSP_INLINE void Dsp56300::StepOne() {
+-    const u32 addr = pc;
++DSP_INLINE u32 Dsp56300::StepAt(u32 addr) {
+     curPc_ = addr;
+     const Insn& d = Fetch(addr);
+     ++instructionCount;
+     const u32 fallThrough = addr + d.len;
+     u32 next = fallThrough;
+     d.exec(*this, d, addr, next);
+-    if ((sr & kLF) && fallThrough - 1 == la && next == fallThrough && d.op != Op::Rep) LoopCheck(la, next);
+-    pc = next & kMask24;
++    // (the cheapest test first: few instructions end at LA)
++    if (fallThrough - 1 == la && (sr & kLF) && next == fallThrough && d.op != Op::Rep) LoopCheck(la, next);
++    return next & kMask24;
+ }
+ 
+-void Dsp56300::Step() { StepOne(); }
++DSP_INLINE void Dsp56300::StepOne() { pc = StepAt(pc); }
++
++void Dsp56300::Step() {
++    StepOne();
++    MaterializeCcr();
++}
++
++#if defined(__has_cpp_attribute) && __has_cpp_attribute(gnu::musttail)
++#define DSP_THREADED 1
++// One instruction as StepAt, then, unless RunUntil stops there, the next one's handler as a tail call: every handler
++// has its own indirect branch (better predicted than StepAt's single one) and the PC stays in registers.
++template <Dsp56300::Handler H>
++void Dsp56300::Thread(Dsp56300& c, const Insn* d, u32 addr) {
++    const u32 fallThrough = addr + d->len;
++    u32 next = fallThrough;
++    H(c, *d, addr, next);
++    if (fallThrough - 1 == c.la && (c.sr & kLF) && next == fallThrough && d->op != Op::Rep) c.LoopCheck(c.la, next);
++    next &= kMask24;
++    if (next == c.stopPc_ || c.faulted_ || c.instructionCount > c.endCount_) [[unlikely]] {
++        c.pc = next;                             // (RunUntil faults on the limit)
++        return;
++    }
++    c.curPc_ = next;
++    const Insn* n = &c.Fetch(next);
++    ++c.instructionCount;
++    [[gnu::musttail]] return n->thread(c, n, next);
++}
++#else
++template <Dsp56300::Handler H>
++void Dsp56300::Thread(Dsp56300&, const Insn*, u32) {}
++#endif
+ 
+ bool Dsp56300::RunUntil(u32 stopPc, u64 maxInstructions) {
+     const u64 end = instructionCount + maxInstructions;
+-    while (pc != stopPc && !faulted_) {
++    stopPc_ = stopPc, endCount_ = end, running_ = true;
++#ifdef DSP_THREADED
++    if (pc != stopPc && !faulted_ && instructionCount <= end) {
++        curPc_ = pc;
++        const Insn* d = &Fetch(pc);
++        ++instructionCount;
++        d->thread(*this, d, pc);
++    }
++    if (pc != stopPc && !faulted_) {             // (the limit: checked before each instruction, as below)
++        curPc_ = pc;
++        Fault("instruction limit reached");
++    }
++#else
++    u32 at = pc;                                 // (the PC in a register; no handler reads the member)
++    while (at != stopPc && !faulted_) {
+         if (instructionCount > end) {
+-            curPc_ = pc;
++            curPc_ = at;
+             Fault("instruction limit reached");
+             break;
+         }
+-        StepOne();
++        at = StepAt(at);
+     }
++    pc = at;
++#endif
++    running_ = false;
++    MaterializeCcr();
+     return !faulted_;
+ }
+ 
+diff --git a/src/audio/dsp/Dsp56300.h b/src/audio/dsp/Dsp56300.h
+--- a/src/audio/dsp/Dsp56300.h
++++ b/src/audio/dsp/Dsp56300.h
+@@ -95,14 +95,12 @@
+     // Memory as the program sees it (X through the view, peripherals included). Out-of-range accesses fault.
+     u32 Read(Space s, u32 addr) {
+         addr &= kMask24;
+-        if (s == kX && addr < x_.size()) return x_[addr];
+-        if (s == kY && addr < y_.size()) return y_[addr];
++        if (addr < memWords_[s]) return mem_[s][addr];
+         return ReadSlow(s, addr);
+     }
+     void Write(Space s, u32 addr, u32 value) {
+         addr &= kMask24;
+-        if (s == kX && addr < x_.size()) x_[addr] = value & kMask24;
+-        else if (s == kY && addr < y_.size()) y_[addr] = value & kMask24;
++        if (addr < memWords_[s]) mem_[s][addr] = value & kMask24;
+         else WriteSlow(s, addr, value & kMask24);
+     }
+     // Direct array access (no peripherals, no view) for loaders and tests; P writes invalidate the decode cache.
+@@ -119,6 +117,8 @@
+     u32 x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+     u64 a = 0, b = 0;                            // 56-bit, two's complement in the low 56 bits
+     u32 r[8] = {}, n[8] = {}, m[8] = {};
++    // SR. N Z E U of the last Flags56 are computed when read (ccrPending_: Ccr() / MaterializeCcr()); between
++    // Step / RunUntil calls `sr` is always complete.
+     u32 sr = 0xC00300, omr = 0, la = 0, lc = 0, sp = 0;
+     u32 ssh[16] = {}, ssl[16] = {};
+     u32 pc = 0;
+@@ -150,13 +150,25 @@
+         u8 reg = 0;                              // 6-bit register code
+         u8 mode = 0, ear = 0;
+         u32 addr = 0;
++        // (Resolve: the mode as arithmetic, so EffectiveAddress needs no branch on it)
++        s8 inc = 0, nMul = 0;                    // Rn + inc + nMul * Nn
++        u8 preAddr = 0;                          // the address is the updated value (else Rn's old one)
++        u8 writeBack = 0;                        // Rn takes the updated value
++        u8 checkM = 0;                           // the update is address arithmetic (Mn must be linear)
++        u8 absolute = 0;                         // the address is `addr`
++        u8 bad = 0;                              // no effective address (faults)
+     };
+     static constexpr u8 kAbs = 8, kImm = 9, kShort = 10;
+     struct Insn;
+     // Each decoded instruction carries the handler of its form (chosen once, at decode).
+     using Handler = void (*)(Dsp56300& c, const Insn& d, u32 addr, u32& next);
++    // RunUntil's threaded form (with GCC's musttail): the handler, then the next instruction's `thread` as a tail call
++    using Threaded = void (*)(Dsp56300& c, const Insn* d, u32 addr);
+     struct Insn {
+         Handler exec = nullptr;                  // null: not decoded yet
++        Threaded thread = nullptr;               // (set with exec)
++        mutable u8 fuse = 0;                     // DO: its body runs as a fused loop (FusedLoop): 0 not known, 1, 2 no
++        mutable u32 fuseEpoch = 0;               // (pEpoch_ when `fuse` was found)
+         Op op = Op::Undecoded;
+         u8 len = 1;
+         // data ALU (parallel)
+@@ -180,18 +192,51 @@
+     static void ExecNonParallel(Dsp56300& c, const Insn& d, u32 addr, u32& next);
+     static void ExecMoveDisp(Dsp56300& c, const Insn& d, u32 addr, u32& next);
+     static Handler ParallelHandler(Move m, Alu a);
++    static Threaded ParallelThreaded(Move m, Alu a);
++    // The pure memory moves (no ALU operation; about half of the GP's instructions): one handler per space,
++    // addressing mode, direction and register kind (a plain register or not), chosen at decode
++    // register kinds of the specialized moves: 0 any (ReadReg / WriteDest), 1 plain (plain_), 2 A, 3 B
++    template <u32 Kind>
++    u32 KindRead(u32 code);
++    template <u32 Kind>
++    void KindWrite(u32 code, u32 value);
++    u32 LimitedAcc(u64 v);                       // A / B read as 24 bits: the data shifter and limiter
++    u32 RegKind(u32 code) const;
++    template <u32 S, u32 Mode, bool Load, u32 Kind>
++    static void ExecMove(Dsp56300& c, const Insn& d, u32 addr, u32& next);
++    template <u32 SrcKind, u32 DstKind>
++    static void ExecRegMove(Dsp56300& c, const Insn& d, u32 addr, u32& next);
++    template <u32 S, bool Load, u32 Kind>
++    static void ExecMoveDispK(Dsp56300& c, const Insn& d, u32 addr, u32& next);
++    template <u32 Mode>
++    u32 ModeAddress(const MemOp& o);
++    bool MoveHandlers(const Insn& d, Handler& exec, Threaded& thread) const;
++    template <Handler H>
++    static void Thread(Dsp56300& c, const Insn* d, u32 addr);
++    u32 stopPc_ = 0;                             // (RunUntil's stop address and instruction limit, for Thread)
++    u64 endCount_ = 0;
++    bool running_ = false;                       // (inside RunUntil)
++    bool peripheralAccess_ = false;              // a peripheral was read or written (FusedLoop stops there)
++    u32 pEpoch_ = 0;                             // (counts P writes: decoded instructions changed)
++    bool FusedLoop(const Insn& dor, u32& next);
++    bool Fusable(const Insn& d) const;
+     template <Alu A>
+     void AluOp(const Insn& d);
+     u32* PlainReg(u32 code);
+-    void MoveOperand(const MemOp& o, void* dest);   // a memory move's source / address (dest: a MoveDest)
++    void MoveSource(const MemOp& o, u32& value, u32& addr);   // a memory move's source value / address
++    void MoveFinish(const MemOp& o, u32 value, u32 addr);     // and its destination write
++    void WriteDest(u32 reg, u32 value);
+     // plain_[code]: the 24-bit register of a register code when it is a plain one (x0..y1, r, n, m), else null
+     u32* plain_[64] = {};
+     void Decode(u32 addr, Insn& d);
+     void DecodeParallel(u32 w, u32 ext, Insn& d) const;
+     static void DecodeAluByte(u32 byte, Insn& d);
+     void Resolve(Insn& d);                       // handler and register pointers of a decoded instruction
++    static void PrepareAddress(MemOp& o);
++    void AddressFault(const MemOp& o);
+     const Insn& Fetch(u32 addr);
+     void StepOne();
++    u32 StepAt(u32 addr);                        // one instruction at `addr`; returns the next PC
+     void Execute(const Insn& d, u32 addr, u32& next);
+     void LoopCheck(u32 lastWord, u32& next);
+ 
+@@ -209,18 +254,27 @@
+     u64 Source56(u32 code);                      // ALU source as a 56-bit operand
+     u32 IntegerShift() const;                    // 47 / 48 / 46: no scaling / scale down / scale up
+     void Flags56(u64 r, bool v, bool setC, bool c);
++    void MaterializeCcr() {                      // N Z E U of the pending Flags56 result into sr
++        if (ccrPending_) MaterializeCcrSlow();
++    }
++    void MaterializeCcrSlow();
++    u64 ccrResult_ = 0;                          // the pending result (N Z E U not yet in sr)
++    bool ccrPending_ = false;
+     u64 Saturate(u64 r, bool& v) const;          // SM = 1: 48-bit arithmetic saturation (L: instruction list)
+     u64 Round(u64 acc);
+     u64 Add56(u64 d, u64 s, bool& c, bool& v) const;
+     u64 Sub56(u64 d, u64 s, bool& c, bool& v) const;
+-    bool Condition(u32 cc) const;
++    bool Condition(u32 cc);
+     void Push(u32 hi, u32 lo);
+     void Pop(u32& hi, u32& lo);
+ 
+     void Fault(const char* fmt, ...);
+ 
+     std::vector<u32> x_, y_, p_;
++    u32* mem_[3] = {};                           // (X, Y data; P none: its accesses take the slow path)
++    u32 memWords_[3] = {};
+     std::vector<Insn> decoded_;
++    u32 pWords_;                                 // (p_.size(): the fetch's bound)
+     Insn outside_;                               // fetched beyond P: faults
+     u32 viewBase_ = 0, viewSize_ = 0, viewTarget_ = 0;
+     Peripherals* periph_;

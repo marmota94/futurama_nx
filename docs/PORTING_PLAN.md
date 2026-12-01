@@ -437,8 +437,18 @@ C. Carried over from M5 (open, 2026-12-01):
     DSP56300 interpreter (StepOne's dispatch, operand moves, address generation), the VP ~2%. A histogram of the
     DSP PCs (an experiment, not kept): 10,455 instructions per 32-sample frame (effects 2-8 already skipped), spread
     over the executive and effects 0, 1, 9 with no wait loop to cut, i.e. ~55 host cycles per DSP instruction.
-    Open: the interpreter must get about 2x faster (or the mix must run elsewhere) for stock clocks; the docked
-    bench to run again after that fix. The CPU times of M5 / M6 (handheld) are at 1785 MHz and need re-measuring.
+    The interpreter, 1.5x faster (`patches/0003-dsp56300-speed.patch`, bit for bit the same output): autotest
+    `dspbench` (src/nx/NxDspBench.h; `tools/dsp_bench.cpp` the same on the PC) runs the GP / EP on deterministic
+    bins for 30,000 frames in two modes (the game's, and the full chain with every bin driven) and logs a hash of
+    every output sample and the time per frame. Switch at 1020 MHz, game mode, the same hashes at every step:
+    660 us per frame before; lazy N Z E U (computed when the CCR is read), the fetch loop tightened 640; threaded
+    dispatch (GCC 15's musttail: each handler jumps to the next) 622; DO bodies of plain parallel instructions run
+    as fused loops 607; pure memory moves as handlers per space / addressing mode / direction 530; the same for
+    accumulator moves (the limiter inline), register moves and (Rn+disp) moves 438 (full chain 1520 -> 1009). The
+    patch was reviewed against the original for exactness (a DO at the instruction limit or overflowing the stack
+    ran its first body instruction: fixed, with a complete PC / SR for the peripherals).
+    Open: the bench tour at stock clocks with this build (handheld and docked: the mix load, which should be
+    ~70% in 1-1 from 94%); the CPU times of M5 / M6 (handheld) are at 1785 MHz and need re-measuring.
 13. The image: the M5 changes (raw vertex upload, shaders/simple.frag) were checked only by eye in four screenshots
     (1-1, 1-4, 3-1 right; the one in code 10 caught a fade). Checked again by eye in the M6 tours' screenshots (all 22
     level codes, both aspects).

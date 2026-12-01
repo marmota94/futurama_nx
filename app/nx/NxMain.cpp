@@ -30,6 +30,7 @@
 #include "nx/NxGamepads.h"
 #include "nx/NxLauncher.h"
 #include "nx/NxLog.h"
+#include "nx/NxDspBench.h"
 #include "nx/NxProfiler.h"
 #include "nx/NxTrainer.h"
 #include "platform/sdl/MovieService.h"
@@ -194,6 +195,17 @@ int main(int argc, char** argv) {
     {
         std::vector<u8> data;
         if (vfs.ReadFile("xbox/dsstdfx.bin", data)) soundBackend.SetEffectsImage(data);
+        for (const bool game : {true, false}) {
+            if (!autotest.DspBench()) break;
+            u64 hash = 0;
+            double us = 0;
+            if (game) nx::ProfilerInit(), nx::ProfilerStart();   // (the game mode's hot spots, as "prof dspbench")
+            const bool ok = nx::DspBenchRun(data, xbeFile, game, hash, us, error);
+            if (game) nx::ProfilerStop(), nx::ProfilerReport("dspbench", 96);
+            if (ok)
+                nx::Log("dspbench %s: hash %016llx, %.2f us per frame", game ? "game" : "full", (unsigned long long)hash, us);
+            else nx::Log("dspbench %s: %s", game ? "game" : "full", error.c_str());
+        }
         soundBackend.LoadXbeTables(xbeFile);
     }
     platform::MovieService movies(vfs, &soundBackend, xbeFile);

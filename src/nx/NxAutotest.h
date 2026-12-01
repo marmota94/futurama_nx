@@ -15,6 +15,8 @@
 //   scale <frame> <factor>          the render scale (DkDevice::SetRenderScale; 0 = auto)
 //   profile <frame> <frames>        the main thread sampled for <frames> frames (NxProfiler.h), then reported
 //   profile_audio <frame> <frames>  the same for the audio mix thread (core 2) instead of the main thread
+//   dspbench                        before the game starts: src/nx/NxDspBench.h (the DSP interpreter's output hashes
+//                                   and time per frame) to the log
 //   bench <frame> <frames> [<first> <last>]   the level tour (M5's measurement): from <frame>, every level code
 //                                   first..last (default 0..21) in turn for <frames> frames each: the warp, its
 //                                   intro movie skipped, then walking and attacking with health refilled; each
@@ -49,6 +51,7 @@ public:
     u64 RawInput(u32 frame) const;                    // (HidNpadButton_* bits)
     bool Quit(u32 frame) const { return active_ && quit_ && frame >= quitFrame_; }
     u32 RecordSeconds() const { return recordSeconds_; }   // (0: none)
+    bool DspBench() const { return dspBench_; }
     // The trainer / device actions due this frame (warp, cheat, skipmovie, scale), in script order.
     struct Action {
         u32 frame;
@@ -64,6 +67,7 @@ private:
     };
     bool active_ = false, quit_ = false;
     u32 quitFrame_ = 0, shotEvery_ = 0, recordSeconds_ = 0;
+    bool dspBench_ = false;
     std::vector<u32> shots_;
     struct NamedShot {
         u32 frame;
